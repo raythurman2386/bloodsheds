@@ -16,8 +16,8 @@ A complete, pure-Blood port of the active raster-hydrology core of
 - **GPL-3.0-or-later**, with upstream attribution in [NOTICE](NOTICE) and
   [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-> Status: `0.1.0` review build. Nothing has been committed, pushed, tagged or
-> published; see [CHANGELOG.md](CHANGELOG.md) and [AGENTS.md](AGENTS.md).
+> Status: `0.1.0` initial public release. See [CHANGELOG.md](CHANGELOG.md) and the
+> known gaps below; no tagged release or package publication yet.
 
 ## Repository layout
 

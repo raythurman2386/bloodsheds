@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The project follows
 GPL-3.0-or-later and tracks upstream pysheds behavior at commit
 `06544cd0570226a2ecfc5942818bf52665d892d8`.
 
-## 0.1.0 — unreleased (review build)
+## 0.1.0 — initial public release
 
 ### Added
 
@@ -56,6 +56,7 @@ are follow-ups), CRS subset, no BigTIFF/progressive JPEG, WASM adapter does not 
 MFD accumulation/catchment or polygonize/ASCII, whole-raster in-memory processing, and
 preserved pysheds quirks documented in `docs/PARITY.md`.
 
-### Not done in this build
+### Release status
 
-- No git commit, push, tag or package publication has been performed (pending review).
+- Initial public release on GitHub (`raythurman2386/bloodsheds`).
+- No tagged release or package publication has been performed yet.
