@@ -1,7 +1,7 @@
 # bloodsheds
 
 A complete, pure-Blood port of the active raster-hydrology core of
-[pysheds](https://github.com/mdbartos/pysheds), pinned to upstream commit
+[pysheds](https://github.com/pysheds/pysheds), pinned to upstream commit
 `06544cd0570226a2ecfc5942818bf52665d8928d` (pysheds 0.4.x, GPL-3.0-or-later).
 
 - **Pure Blood core** (`caps: []`, no FFI, no C libraries): no Python, NumPy, Numba,

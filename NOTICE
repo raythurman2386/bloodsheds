@@ -15,7 +15,7 @@ program. If not, see <https://www.gnu.org/licenses/>.
 bloodsheds is a pure-Blood port of the active modules of pysheds:
   pysheds
   Copyright (c) 2016 Matt Bartos and pysheds contributors
-  Upstream repository: https://github.com/mdbartos/pysheds
+  Upstream repository: https://github.com/pysheds/pysheds
   Upstream commit: 06544cd0570226a2ecfc5942818bf52665d8928d
   License: GPL-3.0-or-later
 

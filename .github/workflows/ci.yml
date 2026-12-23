@@ -104,8 +104,12 @@ jobs:
 
       - name: Clone pinned pysheds oracle
         run: |
-          git clone https://github.com/mdbartos/pysheds.git /tmp/pysheds
-          git -C /tmp/pysheds checkout 06544cd0570226a2ecfc5942818bf52665d8928d
+          git clone --depth 1 --branch master https://github.com/pysheds/pysheds.git /tmp/pysheds
+          actual="$(git -C /tmp/pysheds rev-parse HEAD)"
+          if [ "$actual" != "06544cd0570226a2ecfc5942818bf52665d8928d" ]; then
+            echo "pysheds master moved: expected pinned 06544cd..., got $actual" >&2
+            exit 1
+          fi
 
       - name: Fetch and build CLI
         run: |
