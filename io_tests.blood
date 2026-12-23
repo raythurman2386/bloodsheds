@@ -1,0 +1,124 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bloodsheds contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace bloodsheds
+
+test "ascii fixture round trip" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("fixtures/upstream/dir.asc")?
+        let opts = ReadAsciiOptions.default()
+        let fdir = read_ascii_text(text, opts)?
+        assert fdir.rows() == 359u64 && fdir.cols() == 367u64
+        assert fdir.dtype == Dtype.F64
+        assert near(fdir.vf.affine.c, -97.4849999999961, 1e-12)
+        assert near(fdir.vf.affine.f, 32.82166666666536, 1e-12)
+        assert fdir.vf.nodata == 255.0
+        let out = to_ascii_text(fdir, .None, WriteAsciiOptions.default())?
+        let opts2 = ReadAsciiOptions.default()
+        opts2.dtype = Dtype.U8
+        let back = read_ascii_text(out, opts2)?
+        assert back.rows() == 359u64 && back.cols() == 367u64
+        assert back.dtype == Dtype.U8
+        assert back.vf.nodata == 255.0
+        let i: u64 = 0u64
+        while i < back.data.len() {
+            if back.data[i] != fdir.data[i] { assert false }
+            i += 1u64
+        }
+        // Malformed input fails typed instead of trapping.
+        let bad = try {
+            let _r = read_ascii_text("garbage", opts)?
+            false
+        } catch {
+            ShedError.Parse { .. } => true,
+            _ => false,
+        }
+        assert bad
+    }
+}
+
+test "geotiff dem roi and round trip" {
+    provide { std.sys.Host } {
+        let dem_bytes = std.sys.Fs.read("fixtures/upstream/dem.tif")?
+        let dem = read_raster_bytes(dem_bytes.view_of(), ReadRasterOptions.default())?
+        assert dem.rows() == 359u64 && dem.cols() == 367u64
+        assert dem.dtype == Dtype.I16
+        assert dem.vf.nodata == -32768.0
+        assert dem.vf.crs.epsg == 4326i64
+        assert near(dem.vf.affine.c, -97.4849999999961, 1e-12)
+        assert near(dem.vf.affine.f, 32.82166666666536, 1e-12)
+        assert dem.data[0] == 214.0 && dem.data[1] == 212.0
+        assert dem.data[100u64 * 367u64 + 100u64] == 224.0
+        let roi_bytes = std.sys.Fs.read("fixtures/upstream/roi.tif")?
+        let roi = read_raster_bytes(roi_bytes.view_of(), ReadRasterOptions.default())?
+        assert roi.rows() == 100u64 && roi.cols() == 70u64
+        assert roi.dtype == Dtype.F32
+        assert near(roi.data[0], 1238.5999755859375, 1e-9)
+        // Window read matching upstream io.read_raster window semantics.
+        let wopts = ReadRasterOptions.default()
+        wopts.window = .Some((-97.4, 32.6, -97.3, 32.7))
+        let win = read_raster_bytes(dem_bytes.view_of(), wopts)?
+        assert win.rows() == 120u64 && win.cols() == 120u64
+        assert win.data[0] == 185.0
+        assert near(win.vf.affine.c, -97.4, 1e-12)
+        assert near(win.vf.affine.f, 32.7, 1e-12)
+        // Write round-trip with LZW and tiled blocks.
+        let text = std.sys.Fs.read_text("fixtures/upstream/dir.asc")?
+        let aopts = ReadAsciiOptions.default()
+        aopts.dtype = Dtype.U8
+        let fdir = read_ascii_text(text, aopts)?
+        let w = WriteRasterOptions.default()
+        w.blockxsize = 16u64
+        w.blockysize = 16u64
+        w.compress = "LZW"
+        let out = to_raster_bytes(fdir, .None, w)?
+        assert out.len() > 100u64
+        let ropts = ReadRasterOptions.default()
+        let back = read_raster_bytes(out.view_of(), ropts)?
+        assert back.rows() == 359u64 && back.cols() == 367u64
+        assert back.dtype == Dtype.U8
+        assert back.vf.nodata == 255.0
+        assert back.vf.crs.epsg == 4326i64
+        let i: u64 = 0u64
+        while i < back.data.len() {
+            if back.data[i] != fdir.data[i] { assert false }
+            i += 1u64
+        }
+        // Deflate round-trip too.
+        let w2 = WriteRasterOptions.default()
+        w2.compress = "deflate"
+        let out2 = to_raster_bytes(fdir, .None, w2)?
+        let back2 = read_raster_bytes(out2.view_of(), ReadRasterOptions.default())?
+        assert back2.data[0] == fdir.data[0]
+        assert back2.data[back2.data.len() - 1u64] == fdir.data[fdir.data.len() - 1u64]
+        // Malformed TIFF fails typed instead of trapping.
+        let bad: Vec<u8> = [0u8, 1u8, 2u8, 3u8].to_vec()
+        let failed = try {
+            let _r = read_raster_bytes(bad.view_of(), ReadRasterOptions.default())?
+            false
+        } catch {
+            ShedError.Parse { .. } | ShedError.Unsupported { .. } => true,
+            _ => false,
+        }
+        assert failed
+    }
+}
+
+test "lzw wide-tile width transitions round trip" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("fixtures/upstream/dir.asc")?
+        let aopts = ReadAsciiOptions.default()
+        aopts.dtype = Dtype.U8
+        let fdir = read_ascii_text(text, aopts)?
+        let w = WriteRasterOptions.default()
+        w.compress = "lzw"
+        // Default 256x256 tiles exceed the 9->10 bit LZW code-width transition.
+        let out = to_raster_bytes(fdir, .None, w)?
+        let back = read_raster_bytes(out.view_of(), ReadRasterOptions.default())?
+        assert back.rows() == fdir.rows() && back.cols() == fdir.cols()
+        let i: u64 = 0u64
+        while i < back.data.len() {
+            if back.data[i] != fdir.data[i] { assert false }
+            i += 1u64
+        }
+    }
+}

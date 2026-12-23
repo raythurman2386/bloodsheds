@@ -1,0 +1,713 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bloodsheds contributors
+// SPDX-FileCopyrightText: Copyright (c) 2016 Matt Bartos and pysheds contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// HAND, Strahler stream order, river networks/profiles and per-cell terrain metrics.
+namespace bloodsheds
+
+pub struct ProfilesResult {
+    pub profiles: Vec<Vec<i64>>
+    pub connections: Vec<(i64, i64)>
+}
+
+pub fn Grid.compute_hand(
+    g: Grid, fdir: Raster, dem: Raster, mask: Raster, opts: HandOptions,
+) -> Raster fails { ShedError } {
+    let fdir_dtype = if opts.routing == Routing.D8 { Dtype.I64 } else { Dtype.F64 }
+    let fdir_v = grid_input_typed(g, fdir, opts.view.clone(), fdir_dtype, fdir.vf.nodata)?
+    let dem_v = grid_input_typed(g, dem, opts.view.clone(), Dtype.F64, dem.vf.nodata)?
+    let mask_v = grid_input_typed(g, mask, opts.view.clone(), Dtype.Bool, 0.0)?
+    let rows = fdir_v.vf.rows
+    let cols = fdir_v.vf.cols
+    let n = rows * cols
+    let nodata_out = match opts.nodata_out {
+        .Some(v) => v,
+        .None => if opts.return_index { -1.0 } else { std.f64.NAN },
+    }
+    let hand_idx: Vec<i64> = match opts.routing {
+        Routing.D8 => {
+            let nodata_cells = get_nodata_cells(fdir_v)
+            let invalid = invalid_dir_mask(fdir_v.data.view_of(), opts.dirmap)
+            let work = fdir_v.data.clone()
+            let i: u64 = 0u64
+            while i < n {
+                if nodata_cells[i] != 0u8 || invalid[i] != 0u8 { work[i] = 0.0 }
+                i += 1u64
+            }
+            zero_rim_2d(mut work, rows, cols, 0.0)
+            let mask_data = mask_v.data.clone()
+            zero_rim_2d(mut mask_data, rows, cols, 0.0)
+            let rdir = reversed_dirmap(opts.dirmap)
+            let offsets: [i64; 8] = [
+                -(cols.to_i64()), 1i64 - cols.to_i64(), 1i64, 1i64 + cols.to_i64(),
+                cols.to_i64(), -1i64 + cols.to_i64(), -1i64, -1i64 - cols.to_i64(),
+            ]
+            let hand: Vec<i64> = Vec.filled(n, -1i64)
+            if opts.algorithm == .Recursive {
+                let parents: Vec<u64> = []
+                let i2: u64 = 0u64
+                while i2 < n {
+                    if mask_data[i2] != 0.0 { hand[i2] = i2.to_i64(); parents.push(i2) }
+                    i2 += 1u64
+                }
+                let stack: Vec<u64> = []
+                let pi: u64 = 0u64
+                while pi < parents.len() {
+                    let parent = parents[pi]
+                    stack.push(parent)
+                    while stack.len() > 0u64 {
+                        let child = stack[stack.len() - 1u64]
+                        stack.truncate(stack.len() - 1u64)
+                        let kk: i64 = 7i64
+                        while kk >= 0i64 {
+                            let k = kk.to_u64()
+                            let neighbor = child.to_i64() + offsets[k]
+                            if neighbor >= 0i64 && neighbor < n.to_i64() {
+                                let nu = neighbor.to_u64()
+                                if work[nu].to_i64() == rdir[k] && hand[nu] == -1i64 {
+                                    hand[nu] = parent.to_i64()
+                                    stack.push(nu)
+                                }
+                            }
+                            kk -= 1i64
+                        }
+                    }
+                    pi += 1u64
+                }
+            } else {
+                let cur: Vec<u64> = []
+                let next: Vec<u64> = []
+                let i2: u64 = 0u64
+                while i2 < n {
+                    if mask_data[i2] != 0.0 { hand[i2] = i2.to_i64(); cur.push(i2) }
+                    i2 += 1u64
+                }
+                while true {
+                    if cur.len() == 0u64 { break }
+                    while cur.len() > 0u64 {
+                        let k = cur[cur.len() - 1u64]
+                        cur.truncate(cur.len() - 1u64)
+                        let j: u64 = 0u64
+                        while j < 8u64 {
+                            let neighbor = k.to_i64() + offsets[j]
+                            if neighbor >= 0i64 && neighbor < n.to_i64() {
+                                let nu = neighbor.to_u64()
+                                if work[nu].to_i64() == rdir[j] && hand[nu] < 0i64 {
+                                    hand[nu] = hand[k]
+                                    next.push(nu)
+                                }
+                            }
+                            j += 1u64
+                        }
+                    }
+                    while next.len() > 0u64 {
+                        let nc = next[next.len() - 1u64]
+                        next.truncate(next.len() - 1u64)
+                        cur.push(nc)
+                    }
+                }
+            }
+            hand
+        },
+        Routing.Dinf => {
+            let nodata_cells = get_nodata_cells(fdir_v)
+            let a2d = angle_to_d8(fdir_v, opts.dirmap, nodata_cells)
+            let f0 = a2d.0
+            let f1 = a2d.1
+            zero_rim_2d_i64(mut f0, rows, cols, 0i64)
+            zero_rim_2d_i64(mut f1, rows, cols, 0i64)
+            let mask_data = mask_v.data.clone()
+            zero_rim_2d(mut mask_data, rows, cols, 0.0)
+            let rdir = reversed_dirmap(opts.dirmap)
+            let offsets: [i64; 8] = [
+                -(cols.to_i64()), 1i64 - cols.to_i64(), 1i64, 1i64 + cols.to_i64(),
+                cols.to_i64(), -1i64 + cols.to_i64(), -1i64, -1i64 - cols.to_i64(),
+            ]
+            let hand: Vec<i64> = Vec.filled(n, -1i64)
+            if opts.algorithm == .Recursive {
+                let parents: Vec<u64> = []
+                let i2: u64 = 0u64
+                while i2 < n {
+                    if mask_data[i2] != 0.0 { hand[i2] = i2.to_i64(); parents.push(i2) }
+                    i2 += 1u64
+                }
+                let stack: Vec<u64> = []
+                let pi: u64 = 0u64
+                while pi < parents.len() {
+                    let parent = parents[pi]
+                    stack.push(parent)
+                    while stack.len() > 0u64 {
+                        let child = stack[stack.len() - 1u64]
+                        stack.truncate(stack.len() - 1u64)
+                        let kk: i64 = 7i64
+                        while kk >= 0i64 {
+                            let k = kk.to_u64()
+                            let neighbor = child.to_i64() + offsets[k]
+                            if neighbor >= 0i64 && neighbor < n.to_i64() {
+                                let nu = neighbor.to_u64()
+                                if (f0[nu] == rdir[k] || f1[nu] == rdir[k]) && hand[nu] == -1i64 {
+                                    hand[nu] = parent.to_i64()
+                                    stack.push(nu)
+                                }
+                            }
+                            kk -= 1i64
+                        }
+                    }
+                    pi += 1u64
+                }
+            } else {
+                let cur: Vec<u64> = []
+                let next: Vec<u64> = []
+                let i2: u64 = 0u64
+                while i2 < n {
+                    if mask_data[i2] != 0.0 { hand[i2] = i2.to_i64(); cur.push(i2) }
+                    i2 += 1u64
+                }
+                while true {
+                    if cur.len() == 0u64 { break }
+                    while cur.len() > 0u64 {
+                        let k = cur[cur.len() - 1u64]
+                        cur.truncate(cur.len() - 1u64)
+                        let j: u64 = 0u64
+                        while j < 8u64 {
+                            let neighbor = k.to_i64() + offsets[j]
+                            if neighbor >= 0i64 && neighbor < n.to_i64() {
+                                let nu = neighbor.to_u64()
+                                if (f0[nu] == rdir[j] || f1[nu] == rdir[j]) && hand[nu] < 0i64 {
+                                    hand[nu] = hand[k]
+                                    next.push(nu)
+                                }
+                            }
+                            j += 1u64
+                        }
+                    }
+                    while next.len() > 0u64 {
+                        let nc = next[next.len() - 1u64]
+                        next.truncate(next.len() - 1u64)
+                        cur.push(nc)
+                    }
+                }
+            }
+            hand
+        },
+        Routing.Mfd => {
+            if opts.algorithm == .Recursive { fail ShedError.NotImplemented("Recursive algorithm not implemented.") }
+            let work = fdir_v.data.clone()
+            zero_rim_3d(mut work, 8u64, rows, cols, 0.0)
+            let mask_data = mask_v.data.clone()
+            zero_rim_2d(mut mask_data, rows, cols, 0.0)
+            let rdir: [u64; 8] = [4u64, 5u64, 6u64, 7u64, 0u64, 1u64, 2u64, 3u64]
+            let offsets: [i64; 8] = [
+                -(cols.to_i64()), 1i64 - cols.to_i64(), 1i64, 1i64 + cols.to_i64(),
+                cols.to_i64(), -1i64 + cols.to_i64(), -1i64, -1i64 - cols.to_i64(),
+            ]
+            let hand: Vec<i64> = Vec.filled(n, -1i64)
+            let cur: Vec<u64> = []
+            let next: Vec<u64> = []
+            let i2: u64 = 0u64
+            while i2 < n {
+                if mask_data[i2] != 0.0 { hand[i2] = i2.to_i64(); cur.push(i2) }
+                i2 += 1u64
+            }
+            while true {
+                if cur.len() == 0u64 { break }
+                while cur.len() > 0u64 {
+                    let k = cur[cur.len() - 1u64]
+                    cur.truncate(cur.len() - 1u64)
+                    let j: u64 = 0u64
+                    while j < 8u64 {
+                        let neighbor = k.to_i64() + offsets[j]
+                        if neighbor >= 0i64 && neighbor < n.to_i64() {
+                            let nu = neighbor.to_u64()
+                            if hand[nu] < 0i64 {
+                                let kix = nu + rdir[j] * n;
+                                if work[kix] > 0.0 {
+                                    hand[nu] = hand[k]
+                                    next.push(nu)
+                                }
+                            }
+                        }
+                        j += 1u64
+                    }
+                }
+                while next.len() > 0u64 {
+                    let nc = next[next.len() - 1u64]
+                    next.truncate(next.len() - 1u64)
+                    cur.push(nc)
+                }
+            }
+            hand
+        },
+    }
+    if opts.return_index {
+        let vals: Vec<f64> = Vec.with_capacity<f64>(n)
+        for v in hand_idx { vals.push(v.to_f64()) }
+        let mask_override: Option<Vec<u8>> = if opts.routing == Routing.Mfd {
+            Option.Some(fdir_v.vf.mask.clone())
+        } else { Option.None }
+        grid_output(vals, 1u64, fdir_v.vf.clone(), fdir_v.metadata, Dtype.I64, .Some(-1.0), mask_override)?
+    } else {
+        let vals: Vec<f64> = Vec.with_capacity<f64>(n)
+        let i: u64 = 0u64
+        while i < n {
+            let j = hand_idx[i]
+            if j == -1i64 { vals.push(std.f64.NAN) }
+            else { vals.push(dem_v.data[i] - dem_v.data[j.to_u64()]) }
+            i += 1u64
+        }
+        let mask_override: Option<Vec<u8>> = if opts.routing == Routing.Mfd {
+            Option.Some(fdir_v.vf.mask.clone())
+        } else { Option.None }
+        grid_output(vals, 1u64, fdir_v.vf.clone(), fdir_v.metadata, Dtype.F64, .Some(nodata_out), mask_override)?
+    }
+}
+
+pub fn Grid.stream_order(
+    g: Grid, fdir: Raster, mask: Raster, opts: StreamOrderOptions,
+) -> Raster fails { ShedError } {
+    if opts.routing != Routing.D8 { fail ShedError.NotImplemented("Only implemented for `d8` routing.") }
+    let fdir_v = grid_input_typed(g, fdir, opts.view.clone(), Dtype.I64, fdir.vf.nodata)?
+    let mask_v = grid_input_typed(g, mask, opts.view.clone(), Dtype.Bool, 0.0)?
+    let rows = fdir_v.vf.rows
+    let cols = fdir_v.vf.cols
+    let n = rows * cols
+    let nodata_cells = get_nodata_cells(fdir_v)
+    let invalid = invalid_dir_mask(fdir_v.data.view_of(), opts.dirmap)
+    let work = fdir_v.data.clone()
+    let i: u64 = 0u64
+    while i < n {
+        if nodata_cells[i] != 0u8 || invalid[i] != 0u8 { work[i] = 0.0 }
+        i += 1u64
+    }
+    let mask_data = mask_v.data.clone()
+    zero_rim_2d(mut mask_data, rows, cols, 0.0)
+    let masked: Vec<f64> = Vec.with_capacity<f64>(n)
+    let k: u64 = 0u64
+    while k < n {
+        masked.push(if mask_data[k] != 0.0 { work[k] } else { 0.0 })
+        k += 1u64
+    }
+    let endnodes = flatten_fdir(masked.view_of(), rows, cols, opts.dirmap)
+    let indegree = bincount_u8(endnodes.view_of(), n)
+    let orig_indegree = indegree.clone()
+    let starts: Vec<u64> = []
+    let s: u64 = 0u64
+    while s < n { if indegree[s] == 0u8 { starts.push(s) }; s += 1u64 }
+    let min_order: Vec<i64> = Vec.filled(n, 9_223_372_036_854_775_807i64)
+    let max_order: Vec<i64> = Vec.filled(n, 1i64)
+    let order: Vec<i64> = Vec.with_capacity<i64>(n)
+    let oi: u64 = 0u64
+    while oi < n { order.push(if mask_data[oi] != 0.0 { 1i64 } else { 0i64 }); oi += 1u64 }
+    let si: u64 = 0u64
+    while si < starts.len() {
+        let startnode = starts[si]
+        let endnode = endnodes[startnode].to_u64()
+        if opts.algorithm == .Recursive {
+            while true {
+                if order[startnode] < min_order[endnode] { min_order[endnode] = order[startnode] }
+                if order[startnode] > max_order[endnode] { max_order[endnode] = order[startnode] }
+                indegree[endnode] = ((indegree[endnode].to_u64() + 255u64) & 255u64).to_u8()
+                if indegree[endnode] == 0u8 {
+                    if min_order[endnode] == max_order[endnode] && orig_indegree[endnode] > 1u8 {
+                        order[endnode] = max_order[endnode] + 1i64
+                    } else {
+                        order[endnode] = max_order[endnode]
+                    }
+                    startnode = endnode
+                    endnode = endnodes[startnode].to_u64()
+                } else {
+                    break
+                }
+            }
+        } else {
+            while indegree[startnode] == 0u8 {
+                if order[startnode] < min_order[endnode] { min_order[endnode] = order[startnode] }
+                if order[startnode] > max_order[endnode] { max_order[endnode] = order[startnode] }
+                indegree[endnode] = ((indegree[endnode].to_u64() + 255u64) & 255u64).to_u8()
+                if min_order[endnode] == max_order[endnode] && orig_indegree[endnode] > 1u8 {
+                    order[endnode] = max_order[endnode] + 1i64
+                } else {
+                    order[endnode] = max_order[endnode]
+                }
+                startnode = endnode
+                endnode = endnodes[startnode].to_u64()
+            }
+        }
+        si += 1u64
+    }
+    let vals: Vec<f64> = Vec.with_capacity<f64>(n)
+    for v in order { vals.push(v.to_f64()) }
+    grid_output(vals, 1u64, fdir_v.vf.clone(), fdir_v.metadata, Dtype.I64, .Some(opts.nodata_out), .None)?
+}
+
+fn prep_stream_inputs(
+    g: Grid, fdir: Raster, mask: Raster, routing: Routing, dirmap: [i64; 8], view_opts: ViewOptions,
+) -> (Raster, Raster, Vec<i64>, Vec<u8>, Vec<f64>, Vec<u64>) fails { ShedError } {
+    if routing != Routing.D8 { fail ShedError.NotImplemented("Only implemented for `d8` routing.") }
+    let fdir_v = grid_input_typed(g, fdir, view_opts.clone(), Dtype.I64, fdir.vf.nodata)?
+    let mask_v = grid_input_typed(g, mask, view_opts, Dtype.Bool, 0.0)?
+    let rows = fdir_v.vf.rows
+    let cols = fdir_v.vf.cols
+    let n = rows * cols
+    let nodata_cells = get_nodata_cells(fdir_v)
+    let invalid = invalid_dir_mask(fdir_v.data.view_of(), dirmap)
+    let work = fdir_v.data.clone()
+    let i: u64 = 0u64
+    while i < n {
+        if nodata_cells[i] != 0u8 || invalid[i] != 0u8 { work[i] = 0.0 }
+        i += 1u64
+    }
+    let mask_data = mask_v.data.clone()
+    zero_rim_2d(mut mask_data, rows, cols, 0.0)
+    let masked: Vec<f64> = Vec.with_capacity<f64>(n)
+    let k: u64 = 0u64
+    while k < n {
+        masked.push(if mask_data[k] != 0.0 { work[k] } else { 0.0 })
+        k += 1u64
+    }
+    let endnodes = flatten_fdir(masked.view_of(), rows, cols, dirmap)
+    let indegree = bincount_u8(endnodes.view_of(), n)
+    let starts: Vec<u64> = []
+    let s: u64 = 0u64
+    while s < n { if indegree[s] == 0u8 { starts.push(s) }; s += 1u64 }
+    (fdir_v, mask_v, endnodes, indegree, mask_data, starts)
+}
+
+pub fn Grid.extract_profiles(
+    g: Grid, fdir: Raster, mask: Raster, opts: ProfilesOptions,
+) -> ProfilesResult fails { ShedError } {
+    let prep = prep_stream_inputs(g, fdir, mask, opts.routing, opts.dirmap, opts.view)?
+    let fdir_v = prep.0
+    let endnodes = prep.2
+    let indegree = prep.3
+    let orig_indegree = indegree.clone()
+    let starts = prep.5
+    let rows = fdir_v.vf.rows
+    let cols = fdir_v.vf.cols
+    let _ = rows; let _ = cols
+    let profiles: Vec<Vec<i64>> = []
+    let connections: Vec<(i64, i64)> = []
+    let si: u64 = 0u64
+    while si < starts.len() {
+        let startnode = starts[si]
+        let endnode = endnodes[startnode]
+        let profile: Vec<i64> = []
+        profile.push(startnode.to_i64())
+        while indegree[startnode] == 0u8 {
+            profile.push(endnode)
+            let eu = endnode.to_u64()
+            indegree[eu] = ((indegree[eu].to_u64() + 255u64) & 255u64).to_u8()
+            if orig_indegree[eu] > 1u8 {
+                let chain_start = profile[0]
+                let chain_end = profile[profile.len() - 1u64]
+                // map set preserving insertion order
+                let found = false
+                let ci: u64 = 0u64
+                while ci < connections.len() {
+                    if connections[ci].0 == chain_start {
+                        connections[ci] = (chain_start, chain_end)
+                        found = true
+                        ci = connections.len()
+                    } else { ci += 1u64 }
+                }
+                if !found { connections.push((chain_start, chain_end)) }
+                if !opts.include_endpoint {
+                    profile.truncate(profile.len() - 1u64)
+                }
+                profiles.push(profile.clone())
+                if indegree[eu] == 0u8 {
+                    profile = []
+                    profile.push(endnode)
+                }
+            }
+            startnode = eu
+            endnode = endnodes[startnode]
+        }
+        si += 1u64
+    }
+    // Map connection keys through profile start indices (exact upstream dict-comprehension).
+    let indices: Vec<(i64, i64)> = []
+    let pi: u64 = 0u64
+    while pi < profiles.len() {
+        let key = profiles[pi][0]
+        let found = false
+        let ii: u64 = 0u64
+        while ii < indices.len() {
+            if indices[ii].0 == key {
+                indices[ii] = (key, pi.to_i64())
+                found = true
+                ii = indices.len()
+            } else { ii += 1u64 }
+        }
+        if !found { indices.push((key, pi.to_i64())) }
+        pi += 1u64
+    }
+    let out_conns: Vec<(i64, i64)> = []
+    let ci: u64 = 0u64
+    while ci < connections.len() {
+        let key = connections[ci].0
+        let value = connections[ci].1
+        let k_idx = lookup_pair(indices.view_of(), key)
+        if k_idx < 0i64 { fail ShedError.BadInput("stream profile connection key missing") }
+        let v_idx = lookup_pair(indices.view_of(), value)
+        if v_idx < 0i64 {
+            v_idx = k_idx
+            // setdefault(value, k_idx)
+            indices.push((value, k_idx))
+        }
+        let found = false
+        let oi: u64 = 0u64
+        while oi < out_conns.len() {
+            if out_conns[oi].0 == k_idx {
+                out_conns[oi] = (k_idx, v_idx)
+                found = true
+                oi = out_conns.len()
+            } else { oi += 1u64 }
+        }
+        if !found { out_conns.push((k_idx, v_idx)) }
+        ci += 1u64
+    }
+    ProfilesResult { profiles, connections: out_conns }
+}
+
+fn lookup_pair(pairs: [(i64, i64)], key: i64) -> i64 {
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        if pairs[i].0 == key { return pairs[i].1 }
+        i += 1u64
+    }
+    -1i64
+}
+
+pub fn Grid.extract_river_network(
+    g: Grid, fdir: Raster, mask: Raster, opts: RiverNetworkOptions,
+) -> FeatureCollection fails { ShedError } {
+    let prep = prep_stream_inputs(g, fdir, mask, opts.routing, opts.dirmap, opts.view)?
+    let fdir_v = prep.0
+    let endnodes = prep.2
+    let indegree = prep.3
+    let orig_indegree = indegree.clone()
+    let starts = prep.5
+    let rows = fdir_v.vf.rows
+    let cols = fdir_v.vf.cols
+    let profiles: Vec<Vec<i64>> = []
+    let si: u64 = 0u64
+    while si < starts.len() {
+        let startnode = starts[si]
+        let endnode = endnodes[startnode]
+        let profile: Vec<i64> = []
+        profile.push(startnode.to_i64())
+        while indegree[startnode] == 0u8 {
+            profile.push(endnode)
+            let eu = endnode.to_u64()
+            indegree[eu] = ((indegree[eu].to_u64() + 255u64) & 255u64).to_u8()
+            if orig_indegree[eu] > 1u8 {
+                profiles.push(profile.clone())
+                profile = []
+                profile.push(endnode)
+            }
+            startnode = eu
+            endnode = endnodes[startnode]
+        }
+        si += 1u64
+    }
+    let features: Vec<LineFeature> = []
+    let gaff = g.viewfinder.affine
+    let fi: u64 = 0u64
+    while fi < profiles.len() {
+        let coords: Vec<(f64, f64)> = []
+        let profile = profiles[fi]
+        let j: u64 = 0u64
+        while j < profile.len() {
+            let idx = profile[j]
+            let yi = (idx / cols.to_i64()).to_u64()
+            let xi = (idx % cols.to_i64()).to_u64()
+            let p = View.affine_transform(gaff, xi.to_f64(), yi.to_f64())
+            let rx = std.f64.round_ties_even(p.0 * 1_000_000.0) / 1_000_000.0
+            let ry = std.f64.round_ties_even(p.1 * 1_000_000.0) / 1_000_000.0
+            coords.push((rx, ry))
+            j += 1u64
+        }
+        features.push(LineFeature { id: fi, coords })
+        fi += 1u64
+    }
+    FeatureCollection { features }
+}
+
+fn cell_dh_data(fdir_v: Raster, dem_data: [f64], routing: Routing, dirmap: [i64; 8]) -> Vec<f64> {
+    let rows = fdir_v.vf.rows
+    let cols = fdir_v.vf.cols
+    let n = rows * cols
+    let dh: Vec<f64> = Vec.filled(n, 0.0)
+    match routing {
+        Routing.D8 => {
+            let nodata_cells = get_nodata_cells(fdir_v)
+            let invalid = invalid_dir_mask(fdir_v.data.view_of(), dirmap)
+            let work = fdir_v.data.clone()
+            let i: u64 = 0u64
+            while i < n {
+                if nodata_cells[i] != 0u8 || invalid[i] != 0u8 { work[i] = 0.0 }
+                i += 1u64
+            }
+            zero_rim_2d(mut work, rows, cols, 0.0)
+            let endnodes = flatten_fdir(work.view_of(), rows, cols, dirmap)
+            let k: u64 = 0u64
+            while k < n {
+                let e = endnodes[k].to_u64()
+                dh[k] = dem_data[k] - dem_data[e]
+                k += 1u64
+            }
+        },
+        Routing.Dinf => {
+            let nodata_cells = get_nodata_cells(fdir_v)
+            let a2d = angle_to_d8(fdir_v, dirmap, nodata_cells)
+            let f0 = a2d.0
+            let f1 = a2d.1
+            let p0 = a2d.2
+            let p1 = a2d.3
+            zero_rim_2d_i64(mut f0, rows, cols, 0i64)
+            zero_rim_2d_i64(mut f1, rows, cols, 0i64)
+            let en0 = flatten_fdir_i64(f0.view_of(), rows, cols, dirmap)
+            let en1 = flatten_fdir_i64(f1.view_of(), rows, cols, dirmap)
+            let k: u64 = 0u64
+            while k < n {
+                let e0 = en0[k].to_u64()
+                let e1 = en1[k].to_u64()
+                dh[k] = p0[k] * (dem_data[k] - dem_data[e0]) + p1[k] * (dem_data[k] - dem_data[e1])
+                k += 1u64
+            }
+        },
+        Routing.Mfd => {
+            let nodata_cells = get_nodata_cells(fdir_v)
+            let work = fdir_v.data.clone()
+            let i: u64 = 0u64
+            while i < work.len() {
+                if nodata_cells[i] != 0u8 { work[i] = 0.0 }
+                i += 1u64
+            }
+            let props = Raster { data: work, bands: 8u64, vf: fdir_v.vf.clone(), dtype: fdir_v.dtype, metadata: fdir_v.metadata }
+            let endnodes = flatten_mfd_fdir(props)
+            let k: u64 = 0u64
+            while k < n {
+                let elev = dem_data[k]
+                let band: u64 = 0u64
+                while band < 8u64 {
+                    let kix = k + band * n;
+                    let e = endnodes[kix].to_u64()
+                    let prop = props.data[kix]
+                    dh[k] = dh[k] + prop * (elev - dem_data[e])
+                    band += 1u64
+                }
+                k += 1u64
+            }
+        },
+    }
+    dh
+}
+
+pub fn Grid.cell_dh(g: Grid, dem: Raster, fdir: Raster, opts: CellDhOptions) -> Raster fails { ShedError } {
+    let fdir_dtype = if opts.routing == Routing.D8 { Dtype.I64 } else { Dtype.F64 }
+    let fdir_v = grid_input_typed(g, fdir, opts.view.clone(), fdir_dtype, fdir.vf.nodata)?
+    let dem_v = grid_input_typed(g, dem, opts.view.clone(), Dtype.F64, dem.vf.nodata)?
+    let dh = cell_dh_data(fdir_v, dem_v.data.view_of(), opts.routing, opts.dirmap)
+    let mask_override: Option<Vec<u8>> = if opts.routing == Routing.Mfd { Option.Some(fdir_v.vf.mask.clone()) } else { Option.None }
+    grid_output(dh, 1u64, fdir_v.vf.clone(), fdir_v.metadata, Dtype.F64, .Some(opts.nodata_out), mask_override)?
+}
+
+fn cell_distances_data(fdir_v: Raster, routing: Routing, dirmap: [i64; 8]) -> Vec<f64> {
+    let rows = fdir_v.vf.rows
+    let cols = fdir_v.vf.cols
+    let n = rows * cols
+    let cdist: Vec<f64> = Vec.filled(n, 0.0)
+    let dx = std.f64.abs(fdir_v.vf.affine.a)
+    let dy = std.f64.abs(fdir_v.vf.affine.e)
+    let dd = std.f64.hypot(dx, dy)
+    let distances: [f64; 8] = [dy, dd, dx, dd, dy, dd, dx, dd]
+    match routing {
+        Routing.D8 => {
+            let nodata_cells = get_nodata_cells(fdir_v)
+            let invalid = invalid_dir_mask(fdir_v.data.view_of(), dirmap)
+            let work = fdir_v.data.clone()
+            let i: u64 = 0u64
+            while i < n {
+                if nodata_cells[i] != 0u8 || invalid[i] != 0u8 { work[i] = 0.0 }
+                i += 1u64
+            }
+            let k: u64 = 0u64
+            while k < n {
+                let di = dir_index(work[k].to_i64(), dirmap)
+                if di >= 0i64 { cdist[k] = distances[di.to_u64()] } else { cdist[k] = 0.0 }
+                k += 1u64
+            }
+        },
+        Routing.Dinf => {
+            let nodata_cells = get_nodata_cells(fdir_v)
+            let a2d = angle_to_d8(fdir_v, dirmap, nodata_cells)
+            let f0 = a2d.0
+            let f1 = a2d.1
+            let p0 = a2d.2
+            let p1 = a2d.3
+            zero_rim_2d_i64(mut f0, rows, cols, 0i64)
+            zero_rim_2d_i64(mut f1, rows, cols, 0i64)
+            let k: u64 = 0u64
+            while k < n {
+                let d0_i = dir_index(f0[k], dirmap)
+                let d1_i = dir_index(f1[k], dirmap)
+                let d0 = if d0_i >= 0i64 { distances[d0_i.to_u64()] } else { 0.0 }
+                let d1 = if d1_i >= 0i64 { distances[d1_i.to_u64()] } else { 0.0 }
+                cdist[k] = p0[k] * d0 + p1[k] * d1
+                k += 1u64
+            }
+        },
+        Routing.Mfd => {
+            let nodata_cells = get_nodata_cells(fdir_v)
+            let work = fdir_v.data.clone()
+            let i: u64 = 0u64
+            while i < work.len() {
+                if nodata_cells[i] != 0u8 { work[i] = 0.0 }
+                i += 1u64
+            }
+            let props = Raster { data: work, bands: 8u64, vf: fdir_v.vf.clone(), dtype: fdir_v.dtype, metadata: fdir_v.metadata }
+            let endnodes = flatten_mfd_fdir(props)
+            let k: u64 = 0u64
+            while k < n {
+                let band: u64 = 0u64
+                while band < 8u64 {
+                    let kix = k + band * n;
+                    let prop = props.data[kix]
+                    cdist[k] = cdist[k] + prop * distances[band]
+                    band += 1u64
+                }
+                k += 1u64
+            }
+        },
+    }
+    cdist
+}
+
+pub fn Grid.cell_distances(
+    g: Grid, fdir: Raster, opts: CellDistancesOptions,
+) -> Raster fails { ShedError } {
+    let fdir_dtype = if opts.routing == Routing.D8 { Dtype.I64 } else { Dtype.F64 }
+    let fdir_v = grid_input_typed(g, fdir, opts.view.clone(), fdir_dtype, fdir.vf.nodata)?
+    let cdist = cell_distances_data(fdir_v, opts.routing, opts.dirmap)
+    let mask_override: Option<Vec<u8>> = if opts.routing == Routing.Mfd { Option.Some(fdir_v.vf.mask.clone()) } else { Option.None }
+    grid_output(cdist, 1u64, fdir_v.vf.clone(), fdir_v.metadata, Dtype.F64, .Some(opts.nodata_out), mask_override)?
+}
+
+pub fn Grid.cell_slopes(
+    g: Grid, dem: Raster, fdir: Raster, opts: CellSlopesOptions,
+) -> Raster fails { ShedError } {
+    let fdir_dtype = if opts.routing == Routing.D8 { Dtype.I64 } else { Dtype.F64 }
+    let fdir_v = grid_input_typed(g, fdir, opts.view.clone(), fdir_dtype, fdir.vf.nodata)?
+    let dem_v = grid_input_typed(g, dem, opts.view.clone(), Dtype.F64, dem.vf.nodata)?
+    let dh = cell_dh_data(fdir_v, dem_v.data.view_of(), opts.routing, opts.dirmap)
+    let cdist = cell_distances_data(fdir_v, opts.routing, opts.dirmap)
+    let n = dh.len()
+    let slopes: Vec<f64> = Vec.with_capacity<f64>(n)
+    let k: u64 = 0u64
+    while k < n {
+        if cdist[k] == 0.0 { slopes.push(0.0) } else { slopes.push(dh[k] / cdist[k]) }
+        k += 1u64
+    }
+    grid_output(slopes, 1u64, dem_v.vf.clone(), dem_v.metadata, Dtype.F64, .Some(opts.nodata_out), .None)?
+}

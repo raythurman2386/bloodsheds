@@ -1,0 +1,60 @@
+{
+  "blood_version": "0.0.19",
+  "bloodsheds_version": "0.1.0",
+  "upstream_commit": "06544cd0570226a2ecfc5942818bf52665d8928d",
+  "timing": "median of 3 runs, seconds, wall clock",
+  "cli_includes_io": true,
+  "cli": {
+    "fixture_dem": {
+      "resolve_flats": 0.0141,
+      "flowdir_d8": 0.0127,
+      "flowdir_dinf": 0.043,
+      "flowdir_mfd": 0.0618,
+      "fill_depressions": 0.0206,
+      "accumulation_d8": 0.0133
+    },
+    "synth1024": {
+      "resolve_flats": 0.0616,
+      "flowdir_d8": 0.0827,
+      "flowdir_dinf": 0.3555,
+      "flowdir_mfd": 0.4787,
+      "fill_depressions": 0.1512,
+      "accumulation_d8": 0.0865
+    }
+  },
+  "pysheds_numba": {
+    "fixture_dem": {
+      "resolve_flats": 0.0587,
+      "flowdir_d8": 0.0048,
+      "flowdir_dinf": 0.0145,
+      "flowdir_mfd": 0.0088,
+      "fill_depressions": 0.1269,
+      "accumulation_d8": 0.0175
+    },
+    "synth1024": {
+      "resolve_flats": 0.078,
+      "flowdir_d8": 0.0117,
+      "flowdir_dinf": 0.0751,
+      "flowdir_mfd": 0.048,
+      "fill_depressions": {
+        "error": "KeyError: int64 generator(func=<function count at 0x7fa447e42de0>, args=(omitted(default=0), omitted(default=1)), has_finalizer=True)"
+      },
+      "accumulation_d8": 0.0407
+    }
+  },
+  "notes": [
+    "Blood CLI timings include TIFF decode and encode; pysheds timings are in-memory kernel calls after JIT warmup.",
+    "WASM timings are in-memory Node.js calls (median of 3) including input copy and output allocation, excluding fetch/instantiation.",
+    "pysheds fill_depressions on the float32 synthetic DEM raises a Numba typing error in the pinned oracle; recorded as an error, not a timing."
+  ],
+  "wasm_node": {
+    "fixture_dem": {
+      "flowdir_d8": 0.0293,
+      "resolve_flats": 0.0384
+    },
+    "synth1024": {
+      "flowdir_d8": 0.36,
+      "resolve_flats": 0.2956
+    }
+  }
+}

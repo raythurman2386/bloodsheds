@@ -1,0 +1,222 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bloodsheds contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Number parsing and formatting helpers (ASCII headers/rows, JSON, GeoJSON).
+namespace bloodsheds
+
+pub fn parse_float_token(text: str) -> f64 fails { ShedError } {
+    let t = text.trim()
+    if t.len() == 0u64 { fail ShedError.Parse("empty numeric token") }
+    let lower = ascii_lower(t)
+    if lower == "nan" || lower == "+nan" || lower == "-nan" { return std.f64.NAN }
+    if lower == "inf" || lower == "+inf" || lower == "infinity" || lower == "+infinity" {
+        return std.f64.INFINITY
+    }
+    if lower == "-inf" || lower == "-infinity" { return std.f64.NEG_INFINITY }
+    let parsed = try { std.num.parse_f64(t)? } catch {
+        std.Malformed { .. } => fail ShedError.Parse("malformed number: ${text}"),
+    }
+    parsed
+}
+
+pub fn parse_i64_token(text: str) -> i64 fails { ShedError } {
+    let t = text.trim()
+    if t.len() == 0u64 { fail ShedError.Parse("empty integer token") }
+    let parsed = try { std.num.parse_i64(t)? } catch {
+        std.Malformed { .. } => fail ShedError.Parse("malformed integer: ${text}"),
+        std.Overflow { .. } => fail ShedError.Parse("integer out of range: ${text}"),
+    }
+    parsed
+}
+
+pub fn parse_u64_token(text: str) -> u64 fails { ShedError } {
+    let t = text.trim()
+    if t.len() == 0u64 { fail ShedError.Parse("empty integer token") }
+    let parsed = try { std.num.parse_u64(t)? } catch {
+        std.Malformed { .. } => fail ShedError.Parse("malformed integer: ${text}"),
+        std.Overflow { .. } => fail ShedError.Parse("integer out of range: ${text}"),
+    }
+    parsed
+}
+
+pub fn format_f64_short(v: f64) -> str {
+    std.text.show(v)
+}
+
+pub fn format_f64_sci(v: f64, prec: u64) -> str {
+    if std.f64.is_nan(v) { return "nan" }
+    if std.f64.is_infinite(v) { return if v < 0.0 { "-inf" } else { "inf" } }
+    let bits = std.f64.to_bits(v)
+    let neg = (bits >> 63u64) != 0u64
+    let a = std.f64.abs(v)
+    let out = ""
+    if neg { out.push("-") }
+    if a == 0.0 {
+        out.push("0")
+        if prec > 0u64 {
+            out.push(".")
+            let z: u64 = 0u64
+            while z < prec { out.push("0"); z += 1u64 }
+        }
+        out.push("e+00")
+        return out
+    }
+    let e_f = std.f64.floor(std.f64.ln(a) / std.f64.ln(10.0))
+    let e = e_f.to_i64()
+    let m = a / std.f64.pow(10.0, e_f)
+    // Guard against log10 rounding at powers of ten.
+    if m >= 10.0 { m = m / 10.0; e += 1i64 }
+    if m < 1.0 { m = m * 10.0; e -= 1i64 }
+    let scale = std.f64.pow(10.0, prec.to_f64())
+    let scaled_f = std.f64.round_ties_even(m * scale)
+    let limit = std.f64.pow(10.0, (prec + 1u64).to_f64())
+    if scaled_f >= limit {
+        scaled_f = scaled_f / 10.0
+        e += 1i64
+    }
+    let digits = scaled_f.to_u64()
+    let ds = ""
+    std.text.push_u64(mut ds, digits)
+    let total = prec + 1u64
+    let padded = ""
+    let pad: u64 = 0u64
+    while pad + ds.len() < total { padded.push("0"); pad += 1u64 }
+    padded.push(ds)
+    // padded has at least total digits; take first digit and next prec digits.
+    out.push_byte(padded.byte(0u64) & 127u8)
+    if prec > 0u64 {
+        out.push(".")
+        let i: u64 = 1u64
+        while i < total {
+            out.push_byte(padded.byte(i) & 127u8)
+            i += 1u64
+        }
+    }
+    out.push("e")
+    if e < 0i64 {
+        out.push("-")
+        e = -e
+    } else {
+        out.push("+")
+    }
+    if e < 10i64 { out.push("0") }
+    std.text.push_i64(mut out, e)
+    out
+}
+
+pub fn format_f64_fixed(v: f64, prec: u64) -> str {
+    if std.f64.is_nan(v) { return "nan" }
+    if std.f64.is_infinite(v) { return if v < 0.0 { "-inf" } else { "inf" } }
+    let bits = std.f64.to_bits(v)
+    let neg = (bits >> 63u64) != 0u64
+    let a = std.f64.abs(v)
+    let scale = std.f64.pow(10.0, prec.to_f64())
+    let scaled_f = std.f64.round_ties_even(a * scale)
+    let out = ""
+    if neg { out.push("-") }
+    if scaled_f > 1.0e19 {
+        return format_f64_sci(v, prec)
+    }
+    let scaled = scaled_f.to_u64()
+    if prec == 0u64 {
+        std.text.push_u64(mut out, scaled)
+        return out
+    }
+    let div = std.f64.pow(10.0, prec.to_f64()).to_u64()
+    let whole = scaled / div
+    let frac = scaled % div
+    std.text.push_u64(mut out, whole)
+    out.push(".")
+    let fs = ""
+    std.text.push_u64(mut fs, frac)
+    let z: u64 = 0u64
+    while z + fs.len() < prec { out.push("0"); z += 1u64 }
+    out.push(fs)
+    out
+}
+
+/// Format a scalar with a numpy-like fmt string ("%d", "%.6f", "%.18e", "%g").
+pub fn format_with_spec(v: f64, spec: str, default_int: bool) -> str {
+    if spec.len() == 0u64 {
+        if default_int { return format_i64_value(v) }
+        return format_f64_sci(v, 18u64)
+    }
+    if spec == "%d" || spec == "%i" || spec == "%u" {
+        return format_i64_value(v)
+    }
+    if spec.ends_with("e") || spec.ends_with("E") {
+        let prec = precision_from_spec(spec)
+        let s = format_f64_sci(v, prec)
+        if spec.ends_with("E") { return ascii_upper(s) }
+        return s
+    }
+    if spec.ends_with("f") || spec.ends_with("F") {
+        let prec = precision_from_spec(spec)
+        let s = format_f64_fixed(v, prec)
+        if spec.ends_with("F") { return ascii_upper(s) }
+        return s
+    }
+    if spec == "%g" || spec == "%G" {
+        return format_f64_short(v)
+    }
+    if default_int { format_i64_value(v) } else { format_f64_sci(v, 18u64) }
+}
+
+pub fn format_i64_value(v: f64) -> str {
+    let out = ""
+    if std.f64.is_nan(v) { return "0" }
+    if std.f64.is_infinite(v) { return if v < 0.0 { "-9223372036854775808" } else { "9223372036854775807" } }
+    let t = std.f64.trunc(v)
+    if t >= 9_223_372_036_854_775_807.0 { return "9223372036854775807" }
+    if t <= -9_223_372_036_854_775_808.0 { return "-9223372036854775808" }
+    std.text.push_i64(mut out, t.to_i64())
+    out
+}
+
+fn precision_from_spec(spec: str) -> u64 {
+    // Find '.' then digits before type letter.
+    let n = spec.len()
+    let i: u64 = 0u64
+    let dot = n
+    while i < n {
+        if spec.byte(i) == 46u8 { dot = i; i = n } else { i += 1u64 }
+    }
+    if dot >= n { return 6u64 }
+    let j = dot + 1u64
+    let val: u64 = 0u64
+    let any = false
+    while j < n {
+        let b = spec.byte(j)
+        if b >= 48u8 && b <= 57u8 {
+            any = true
+            if val < 100u64 { val = val * 10u64 + (b - 48u8).to_u64() }
+            j += 1u64
+        } else {
+            j = n
+        }
+    }
+    if any { val } else { 6u64 }
+}
+
+/// JSON-safe number text (uses shortest round-trip form; NaN/Inf become null).
+pub fn json_number(v: f64) -> str {
+    if std.f64.is_nan(v) || std.f64.is_infinite(v) { return "null" }
+    format_f64_short(v)
+}
+
+pub fn json_string(s: str) -> str {
+    let buf: Vec<u8> = []
+    buf.push(34u8)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 { buf.push(92u8); buf.push(34u8) }
+        else if b == 92u8 { buf.push(92u8); buf.push(92u8) }
+        else if b == 10u8 { buf.push(92u8); buf.push(110u8) }
+        else if b == 13u8 { buf.push(92u8); buf.push(114u8) }
+        else if b == 9u8 { buf.push(92u8); buf.push(116u8) }
+        else { buf.push(b) }
+        i += 1u64
+    }
+    buf.push(34u8)
+    try { std.text.from_utf8(buf)? } catch { _ => "\"\"" }
+}

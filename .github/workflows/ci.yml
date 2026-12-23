@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld nodejs python3
+
+      - name: Install Blood 0.0.19
+        run: |
+          mkdir -p "$HOME/.blood"
+          curl -fsSL -o /tmp/blood.tar.gz \
+            https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood"
+          echo "$HOME/.blood" >> "$GITHUB_PATH"
+          "$HOME/.blood/blood" --version
+
+      - name: Fetch dependencies
+        run: blood pkg fetch
+
+      - name: Check
+        run: blood check
+
+      - name: Tests (includes offline golden parity)
+        run: blood test .
+
+      - name: Lints
+        run: |
+          blood lint bloodsheds
+          blood lint bloodsheds-cli
+          blood lint bloodsheds-wasm
+
+      - name: Build CLI
+        run: blood build bloodsheds_cli.main -o target/bloodsheds-cli
+
+      - name: CLI smoke and demo
+        run: |
+          target/bloodsheds-cli info fixtures/upstream/dem.tif
+          if target/bloodsheds-cli nope 2>/dev/null; then
+            echo "unknown command unexpectedly succeeded" >&2
+            exit 1
+          fi
+          BLOODSHEDS_CLI="$PWD/target/bloodsheds-cli" ./examples/cli_demo.sh "$RUNNER_TEMP/bs-demo"
+
+      - name: Build zero-import WASM
+        run: blood build wasm --target wasm32-unknown-unknown --emit cdylib -o wasm/bloodsheds.wasm
+
+      - name: Node WASM smoke (asserts zero imports)
+        run: node wasm/smoke.js
+
+      - name: Verify WASM has zero imports
+        run: |
+          node - <<'JS'
+          const fs = require('fs');
+          (async () => {
+            const mod = await WebAssembly.compile(fs.readFileSync('wasm/bloodsheds.wasm'));
+            const imports = WebAssembly.Module.imports(mod);
+            if (imports.length !== 0) {
+              console.error('unexpected wasm imports:', imports);
+              process.exit(1);
+            }
+            console.log('wasm imports: 0; exports:', WebAssembly.Module.exports(mod).length);
+          })().catch((e) => { console.error(e); process.exit(1); });
+          JS
+
+  oracle-parity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld python3
+
+      - name: Install Blood 0.0.19
+        run: |
+          mkdir -p "$HOME/.blood"
+          curl -fsSL -o /tmp/blood.tar.gz \
+            https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood"
+          echo "$HOME/.blood" >> "$GITHUB_PATH"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python oracle dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy rasterio pyproj affine numba pandas scipy scikit-image geojson looseversion
+
+      - name: Clone pinned pysheds oracle
+        run: |
+          git clone https://github.com/mdbartos/pysheds.git /tmp/pysheds
+          git -C /tmp/pysheds checkout 06544cd0570226a2ecfc5942818bf52665d8928d
+
+      - name: Fetch and build CLI
+        run: |
+          blood pkg fetch
+          blood build bloodsheds_cli.main -o target/bloodsheds-cli
+
+      - name: Differential parity (56 cases)
+        run: |
+          python tools/parity/compare.py \
+            --cli target/bloodsheds-cli \
+            --pysheds /tmp/pysheds \
+            --workdir "$RUNNER_TEMP/bs-parity" \
+            --out tools/parity/report.json

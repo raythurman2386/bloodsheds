@@ -1,0 +1,117 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bloodsheds contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace bloodsheds
+
+priv fn close(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+test "affine and viewfinder bbox" {
+    let vf = ViewFinder {
+        affine: Affine { a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: 1.0, f: 0.0 },
+        rows: 100u64,
+        cols: 200u64,
+        mask: Vec.filled(20_000u64, 1u8),
+        nodata: 0.0,
+        crs: Crs.epsg_code(4326u32),
+    }
+    let b = vf.bbox()
+    assert close(b.0, 0.0, 1e-10) && close(b.1, 0.0, 1e-10)
+    assert close(b.2, 200.0, 1e-10) && close(b.3, 100.0, 1e-10)
+    let north = ViewFinder {
+        affine: Affine { a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: -1.0, f: 100.0 },
+        rows: 100u64,
+        cols: 200u64,
+        mask: Vec.filled(20_000u64, 1u8),
+        nodata: 0.0,
+        crs: Crs.epsg_code(4326u32),
+    }
+    let bn = north.bbox()
+    assert close(bn.0, 0.0, 1e-10) && close(bn.2, 200.0, 1e-10)
+    assert close(bn.1, 0.0, 1e-10) && close(bn.3, 100.0, 1e-10)
+    let rot = ViewFinder {
+        affine: Affine { a: 0.0, b: -1.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 },
+        rows: 100u64,
+        cols: 200u64,
+        mask: Vec.filled(20_000u64, 1u8),
+        nodata: 0.0,
+        crs: Crs.epsg_code(4326u32),
+    }
+    let br = rot.bbox()
+    assert close(br.0, -100.0, 1e-10) && close(br.2, 0.0, 1e-10)
+    assert close(br.1, 0.0, 1e-10) && close(br.3, 200.0, 1e-10)
+}
+
+test "projection transforms match oracle" {
+    let wgs = Crs.epsg_code(4326u32)
+    let albers = Crs.epsg_code(3083u32)
+    let utm = Crs.epsg_code(32614u32)
+    let merc = Crs.epsg_code(3857u32)
+    let p = projection.transform_point(wgs, albers, -97.4, 32.6, true)?
+    assert close(p.0, 1_743_587.2601611179, 1e-5)
+    assert close(p.1, 7_611_708.352066021, 1e-5)
+    let p2 = projection.transform_point(wgs, utm, -97.4, 32.6, true)?
+    assert close(p2.0, 650_144.3686243972, 1e-5)
+    assert close(p2.1, 3_608_073.9898960385, 1e-5)
+    let p3 = projection.transform_point(wgs, merc, -97.4, 32.6, true)?
+    assert close(p3.0, -10_842_518.403264847, 1e-5)
+    assert close(p3.1, 3_842_330.2172661163, 1e-5)
+    let p4 = projection.transform_point(utm, albers, 600_000.0, 3_600_000.0, true)?
+    assert close(p4.0, 1_693_599.0050202678, 1e-3)
+    assert close(p4.1, 7_603_191.883372611, 1e-3)
+    // Round trips
+    let back = projection.transform_point(albers, wgs, p.0, p.1, true)?
+    assert close(back.0, -97.4, 1e-9) && close(back.1, 32.6, 1e-9)
+    let bu = projection.transform_point(utm, wgs, p2.0, p2.1, true)?
+    assert close(bu.0, -97.4, 1e-9) && close(bu.1, 32.6, 1e-9)
+    // Authority axis order (lat, lon) for EPSG:4326 with always_xy=false.
+    let p5 = projection.transform_point(wgs, albers, 32.6, -97.4, false)?
+    assert close(p5.0, p.0, 1e-6) && close(p5.1, p.1, 1e-6)
+    let pa = projection.transform(wgs, albers, [-97.4, -97.2], [32.6, 32.8], true)?
+    assert close(pa.0[1], 1_761_758.7970004391, 1e-5)
+    assert close(pa.1[1], 7_634_379.045448706, 1e-5)
+    // Unsupported CRS returns typed failure.
+    let custom = Crs { epsg: -1i64, wkt: r#"PROJCS["x"]"#, geographic: false }
+    let bad = try {
+        let _p = projection.transform_point(custom, albers, 0.0, 0.0, true)?
+        false
+    } catch {
+        ShedError.Unsupported { .. } => true,
+        _ => false,
+    }
+    assert bad
+}
+
+test "view nearest linear clip snap" {
+    let vf = ViewFinder {
+        affine: Affine { a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: -1.0, f: 4.0 },
+        rows: 4u64,
+        cols: 4u64,
+        mask: Vec.filled(16u64, 1u8),
+        nodata: -9999.0,
+        crs: Crs.epsg_code(4326u32),
+    }
+    let vals: Vec<f64> = []
+    let i: u64 = 0u64
+    while i < 16u64 { vals.push(i.to_f64()); i += 1u64 }
+    let r = Raster.new(vals, 1u64, vf, Dtype.F64, Metadata.default())?
+    let col_row = View.nearest_cell(1.6, 3.6, r.affine(), "corner")?
+    assert col_row.0 == 2i64 && col_row.1 == 0i64
+    let cr2 = View.nearest_cell(1.6, 3.6, r.affine(), "center")?
+    assert cr2.0 == 1i64 && cr2.1 == 0i64
+    // Clip to a subset mask.
+    let m: Vec<u8> = Vec.filled(16u64, 0u8)
+    m[5u64] = 1u8; m[6u64] = 1u8; m[9u64] = 1u8
+    let clipped = View.clip_to_mask(r, .Some(m), (1u64, 1u64, 1u64, 1u64))?
+    assert clipped.rows() == 4u64 && clipped.cols() == 4u64
+    assert close(clipped.affine().c, 0.0, 1e-12)
+    assert close(clipped.affine().f, 4.0, 1e-12)
+    assert clipped.get(0u64, 1u64, 1u64) == 5.0
+    // Snap to mask.
+    let mask_vals: Vec<f64> = Vec.filled(16u64, 0.0)
+    mask_vals[5u64] = 1.0
+    let mr = Raster.new(mask_vals, 1u64, vf, Dtype.F64, Metadata.default())?
+    let snap = View.snap_to_mask(mr, [(2.0, 2.0)], vf.affine, true)?
+    assert close(snap.points[0].0, 1.0, 1e-12) && close(snap.points[0].1, 3.0, 1e-12)
+    assert close(snap.dist.unwrap_or([])[0], 1.4142135623730951, 1e-12)
+}

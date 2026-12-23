@@ -1,0 +1,38 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bloodsheds contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// End-to-end core pipeline example, runnable as a test:
+///   blood test examples
+namespace bloodsheds_examples
+
+test "core pipeline on the bundled fixture" {
+    provide { std.sys.SystemFs } {
+        let bytes = std.sys.Fs.read("fixtures/upstream/dem.tif")?
+        let ro = bloodsheds.ReadRasterOptions.default()
+        let dem = bloodsheds.read_raster_bytes(bytes.view_of(), ro)?
+
+        let g = bloodsheds.Grid.from_raster(dem.clone())
+        let inflated = g.resolve_flats(dem.clone(), bloodsheds.ResolveFlatsOptions.default())?
+
+        let fo = bloodsheds.FlowDirOptions.default()
+        fo.routing = bloodsheds.Routing.D8
+        let fdir = g.flowdir(inflated, fo)?
+
+        let ao = bloodsheds.AccumulationOptions.default()
+        ao.routing = bloodsheds.Routing.D8
+        let acc = g.accumulation(fdir.clone(), ao)?
+
+        let co = bloodsheds.CatchmentOptions.default()
+        co.xytype = bloodsheds.XyType.Coordinate
+        let catch = g.catchment(-97.29416666666677, 32.73749999999989, fdir.clone(), co)?
+
+        assert dem.vf.rows == 359u64 && dem.vf.cols == 367u64
+        assert bloodsheds.raster_max(acc) > 1000.0
+        assert bloodsheds.raster_max(catch) == 1.0
+
+        // GeoTIFF roundtrip through bytes (host owns file I/O).
+        let wo = bloodsheds.WriteRasterOptions.default()
+        wo.compress = "lzw"
+        let tif = bloodsheds.to_raster_bytes(acc, .None, wo)?
+        assert tif.len() > 1024u64
+    }
+}

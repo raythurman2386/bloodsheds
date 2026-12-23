@@ -1,0 +1,1080 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bloodsheds contributors
+// SPDX-FileCopyrightText: Copyright (c) 2000, Frank Warmerdam; 2007-2015 Even Rouault
+// SPDX-FileCopyrightText: Copyright (c) 2016 Matt Bartos and pysheds contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Classic GeoTIFF/COG reader and writer (pure Blood).
+///
+/// Reads single- and multi-band classic TIFF (little/big endian), strips and tiles,
+/// compression none (1), LZW (5), JPEG (7, baseline), Adobe Deflate (8/32946) and PackBits
+/// (32773), predictors 1 and 2, integer/float sample formats, GeoTIFF GeoKeys (EPSG),
+/// GDAL_NODATA and ModelPixelScale/Tiepoint/Transformation. BigTIFF and unknown formats
+/// fail with typed `ShedError.Unsupported`/`Parse` errors.
+namespace bloodsheds
+
+@derive(Copy)
+priv struct TagRef {
+    typ: u16
+    count: u32
+    data_off: u64
+    byte_len: u64
+}
+
+pub struct TiffHeader {
+    pub little: bool
+    pub width: u64
+    pub height: u64
+    pub samples: u64
+    pub bits: u64
+    pub sample_format: u64
+    pub dtype: Dtype
+    pub compression: u64
+    pub photometric: u64
+    pub planar: u64
+    pub predictor: u64
+    pub tile_width: u64
+    pub tile_height: u64
+    pub tile_offsets: Vec<u64>
+    pub tile_counts: Vec<u64>
+    pub strip_offsets: Vec<u64>
+    pub strip_counts: Vec<u64>
+    pub rows_per_strip: u64
+    pub affine: Affine
+    pub crs: Crs
+    pub nodata: Option<f64>
+    pub ycbcr_subsampling: [u64; 2]
+    pub jpeg_tables: Vec<u8>
+    pub has_jpeg_tables: bool
+}
+
+priv fn read_u8_at(bytes: [u8], at: u64) -> u8 fails { ShedError } {
+    if at >= bytes.len() { fail ShedError.Parse("truncated TIFF") }
+    bytes[at]
+}
+
+priv fn read_u16_at(bytes: [u8], at: u64, little: bool) -> u16 fails { ShedError } {
+    if at > bytes.len() || bytes.len() - at < 2u64 { fail ShedError.Parse("truncated TIFF") }
+    if little { return std.bytes.load_u16_le(bytes, at) }
+    std.bytes.load_u16_be(bytes, at)
+}
+
+priv fn read_u32_at(bytes: [u8], at: u64, little: bool) -> u32 fails { ShedError } {
+    if at > bytes.len() || bytes.len() - at < 4u64 { fail ShedError.Parse("truncated TIFF") }
+    if little { return std.bytes.load_u32_le(bytes, at) }
+    std.bytes.load_u32_be(bytes, at)
+}
+
+priv fn read_u64_at(bytes: [u8], at: u64, little: bool) -> u64 fails { ShedError } {
+    if at > bytes.len() || bytes.len() - at < 8u64 { fail ShedError.Parse("truncated TIFF") }
+    if little { return std.bytes.load_u64_le(bytes, at) }
+    std.bytes.load_u64_be(bytes, at)
+}
+
+priv fn type_size(typ: u16) -> u64 {
+    if typ == 1u16 || typ == 2u16 || typ == 6u16 || typ == 7u16 { 1u64 }
+    else if typ == 3u16 || typ == 8u16 { 2u64 }
+    else if typ == 4u16 || typ == 9u16 || typ == 11u16 || typ == 13u16 { 4u64 }
+    else if typ == 5u16 || typ == 10u16 || typ == 12u16 { 8u64 }
+    else { 0u64 }
+}
+
+priv fn find_tag(
+    bytes: [u8], little: bool, entries_start: u64, entry_count: u64, tag: u16,
+) -> Option<TagRef> fails { ShedError } {
+    let i: u64 = 0u64
+    while i < entry_count {
+        let e = entries_start + i * 12u64
+        let t = read_u16_at(bytes, e, little)?
+        if t == tag {
+            let typ = read_u16_at(bytes, e + 2u64, little)?
+            let count = read_u32_at(bytes, e + 4u64, little)?
+            let sz = type_size(typ)
+            if sz == 0u64 { fail ShedError.Parse("unsupported TIFF tag type") }
+            let total = count.to_u64() * sz
+            if total > 1_000_000_000u64 { fail ShedError.BadInput("TIFF tag too large") }
+            let data_off = if total <= 4u64 {
+                e + 8u64
+            } else {
+                read_u32_at(bytes, e + 8u64, little)?.to_u64()
+            }
+            if data_off > bytes.len() || total > bytes.len() - data_off {
+                fail ShedError.Parse("truncated TIFF tag data")
+            }
+            return .Some(TagRef { typ, count, data_off, byte_len: total })
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn tag_uint(bytes: [u8], little: bool, tr: TagRef, idx: u64) -> u64 fails { ShedError } {
+    if idx >= tr.count.to_u64() { fail ShedError.Parse("TIFF tag index out of range") }
+    if tr.typ == 1u16 || tr.typ == 6u16 || tr.typ == 7u16 {
+        return read_u8_at(bytes, tr.data_off + idx)?.to_u64()
+    }
+    if tr.typ == 3u16 || tr.typ == 8u16 {
+        return read_u16_at(bytes, tr.data_off + idx * 2u64, little)?.to_u64()
+    }
+    if tr.typ == 4u16 || tr.typ == 9u16 || tr.typ == 13u16 {
+        return read_u32_at(bytes, tr.data_off + idx * 4u64, little)?.to_u64()
+    }
+    fail ShedError.Parse("TIFF tag is not an integer array")
+}
+
+priv fn tag_uints(bytes: [u8], little: bool, tr: TagRef) -> Vec<u64> fails { ShedError } {
+    let n = tr.count.to_u64()
+    if n > 10_000_000u64 { fail ShedError.BadInput("TIFF tag array too large") }
+    let out: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(tag_uint(bytes, little, tr, i)?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn tag_double(bytes: [u8], little: bool, tr: TagRef, idx: u64) -> f64 fails { ShedError } {
+    if idx >= tr.count.to_u64() { fail ShedError.Parse("TIFF tag index out of range") }
+    if tr.typ == 12u16 {
+        return std.f64.from_bits(read_u64_at(bytes, tr.data_off + idx * 8u64, little)?)
+    }
+    if tr.typ == 11u16 {
+        return std.f32.from_bits(read_u32_at(bytes, tr.data_off + idx * 4u64, little)?).to_f64()
+    }
+    if tr.typ == 5u16 {
+        let num = read_u32_at(bytes, tr.data_off + idx * 8u64, little)?.to_f64()
+        let den = read_u32_at(bytes, tr.data_off + idx * 8u64 + 4u64, little)?.to_f64()
+        if den == 0.0 { return std.f64.NAN }
+        return num / den
+    }
+    fail ShedError.Parse("TIFF tag is not a floating array")
+}
+
+priv fn tag_doubles(bytes: [u8], little: bool, tr: TagRef) -> Vec<f64> fails { ShedError } {
+    let n = tr.count.to_u64()
+    let out: Vec<f64> = Vec.with_capacity<f64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(tag_double(bytes, little, tr, i)?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn tag_bytes(bytes: [u8], tr: TagRef) -> Vec<u8> {
+    let n = tr.byte_len
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(bytes[tr.data_off + i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn opt_uint(
+    bytes: [u8], little: bool, es: u64, ec: u64, tag: u16, default: u64,
+) -> u64 fails { ShedError } {
+    match find_tag(bytes, little, es, ec, tag)? {
+        .Some(tr) => tag_uint(bytes, little, tr, 0u64)?,
+        .None => default,
+    }
+}
+
+priv fn opt_uint_array(
+    bytes: [u8], little: bool, es: u64, ec: u64, tag: u16,
+) -> Vec<u64> fails { ShedError } {
+    match find_tag(bytes, little, es, ec, tag)? {
+        .Some(tr) => tag_uints(bytes, little, tr)?,
+        .None => {
+            let empty: Vec<u64> = []
+            empty
+        },
+    }
+}
+
+priv fn dtype_from(bits: u64, fmt: u64) -> Dtype fails { ShedError } {
+    if bits == 8u64 {
+        if fmt == 1u64 { return Dtype.U8 }
+        if fmt == 2u64 { return Dtype.I16 }
+        if fmt == 3u64 { return Dtype.F32 }
+    }
+    if bits == 16u64 {
+        if fmt == 1u64 { return Dtype.U16 }
+        if fmt == 2u64 { return Dtype.I16 }
+    }
+    if bits == 32u64 {
+        if fmt == 1u64 { return Dtype.U32 }
+        if fmt == 2u64 { return Dtype.I32 }
+        if fmt == 3u64 { return Dtype.F32 }
+    }
+    if bits == 64u64 {
+        if fmt == 2u64 || fmt == 1u64 { return Dtype.I64 }
+        if fmt == 3u64 { return Dtype.F64 }
+    }
+    fail ShedError.Unsupported("unsupported TIFF sample format (${bits} bits, format ${fmt})")
+}
+
+pub fn tiff_parse_header(bytes: [u8]) -> TiffHeader fails { ShedError } {
+    if bytes.len() < 8u64 { fail ShedError.Parse("not a TIFF: file too short") }
+    let b0 = bytes[0]
+    let b1 = bytes[1]
+    let little = if b0 == 73u8 && b1 == 73u8 { true }
+        else if b0 == 77u8 && b1 == 77u8 { false }
+        else { fail ShedError.Parse("not a TIFF: bad byte-order marker") }
+    let magic = read_u16_at(bytes, 2u64, little)?
+    if magic == 43u16 { fail ShedError.Unsupported("BigTIFF is not supported") }
+    if magic != 42u16 { fail ShedError.Parse("not a classic TIFF: bad magic") }
+    let ifd = read_u32_at(bytes, 4u64, little)?.to_u64()
+    if ifd > bytes.len() || bytes.len() - ifd < 2u64 { fail ShedError.Parse("truncated TIFF IFD") }
+    let count = read_u16_at(bytes, ifd, little)?.to_u64()
+    let es = ifd + 2u64
+    if es > bytes.len() || count * 12u64 + 4u64 > bytes.len() - es {
+        fail ShedError.Parse("truncated TIFF IFD entries")
+    }
+    let width = opt_uint(bytes, little, es, count, 256u16, 0u64)?
+    let height = opt_uint(bytes, little, es, count, 257u16, 0u64)?
+    if width == 0u64 || height == 0u64 { fail ShedError.Parse("TIFF has zero dimensions") }
+    if width > 1_000_000u64 || height > 1_000_000u64 { fail ShedError.BadInput("TIFF dimensions too large") }
+    let bits_arr = opt_uint_array(bytes, little, es, count, 258u16)?
+    let bits = if bits_arr.len() > 0u64 { bits_arr[0] } else { 1u64 }
+    let samples = opt_uint(bytes, little, es, count, 277u16, 1u64)?
+    if samples == 0u64 || samples > 16u64 { fail ShedError.BadInput("unsupported TIFF SamplesPerPixel") }
+    let fmt_arr = opt_uint_array(bytes, little, es, count, 339u16)?
+    let sample_format = if fmt_arr.len() > 0u64 { fmt_arr[0] } else { 1u64 }
+    let dtype = dtype_from(bits, sample_format)?
+    let compression = opt_uint(bytes, little, es, count, 259u16, 1u64)?
+    let photometric = opt_uint(bytes, little, es, count, 262u16, 1u64)?
+    let planar = opt_uint(bytes, little, es, count, 284u16, 1u64)?
+    let predictor = opt_uint(bytes, little, es, count, 317u16, 1u64)?
+    if predictor != 1u64 && predictor != 2u64 {
+        fail ShedError.Unsupported("unsupported TIFF predictor ${predictor}")
+    }
+    if planar != 1u64 && planar != 2u64 {
+        fail ShedError.Unsupported("unsupported TIFF PlanarConfiguration ${planar}")
+    }
+    let tile_width = opt_uint(bytes, little, es, count, 322u16, 0u64)?
+    let tile_height = opt_uint(bytes, little, es, count, 323u16, 0u64)?
+    let tile_offsets = opt_uint_array(bytes, little, es, count, 324u16)?
+    let tile_counts = opt_uint_array(bytes, little, es, count, 325u16)?
+    let strip_offsets = opt_uint_array(bytes, little, es, count, 273u16)?
+    let strip_counts = opt_uint_array(bytes, little, es, count, 279u16)?
+    let rows_per_strip = opt_uint(bytes, little, es, count, 278u16, height)?
+    if tile_offsets.len() == 0u64 && strip_offsets.len() == 0u64 {
+        fail ShedError.Parse("TIFF has neither tile nor strip offsets")
+    }
+    // Geotransform
+    let affine = Affine.identity()
+    match find_tag(bytes, little, es, count, 34264u16)? {
+        .Some(tr) => {
+            if tr.count.to_u64() < 16u64 { fail ShedError.Parse("short ModelTransformation tag") }
+            let m = tag_doubles(bytes, little, tr)?
+            affine = Affine { a: m[0], b: m[1], c: m[3], d: m[4], e: m[5], f: m[7] }
+        },
+        .None => {
+            match find_tag(bytes, little, es, count, 33550u16)? {
+                .Some(trs) => {
+                    let scale = tag_doubles(bytes, little, trs)?
+                    if scale.len() < 2u64 { fail ShedError.Parse("short ModelPixelScale tag") }
+                    let tie = match find_tag(bytes, little, es, count, 33922u16)? {
+                        .Some(trt) => tag_doubles(bytes, little, trt)?,
+                        .None => {
+                            let t: Vec<f64> = Vec.with_capacity<f64>(6u64)
+                            let zi: u64 = 0u64
+                            while zi < 6u64 { t.push(0.0); zi += 1u64 }
+                            t
+                        },
+                    }
+                    if tie.len() < 6u64 { fail ShedError.Parse("short ModelTiepoint tag") }
+                    let i = tie[0]
+                    let j = tie[1]
+                    let tx = tie[3]
+                    let ty = tie[4]
+                    let sx = scale[0]
+                    let sy = scale[1]
+                    affine = Affine {
+                        a: sx, b: 0.0, c: tx - i * sx,
+                        d: 0.0, e: -sy, f: ty + j * sy,
+                    }
+                },
+                .None => {},
+            }
+        },
+    }
+    // GeoKeys -> CRS
+    let crs = Crs.unknown()
+    let geo_ascii = match find_tag(bytes, little, es, count, 34737u16)? {
+        .Some(tr) => tag_bytes(bytes, tr),
+        .None => Vec.with_capacity<u8>(0u64),
+    }
+    let model_type: u64 = 0u64
+    let geographic_code: u64 = 0u64
+    let projected_code: u64 = 0u64
+    let has_geokeys = false
+    match find_tag(bytes, little, es, count, 34735u16)? {
+        .Some(tr) => {
+            has_geokeys = true
+            let keys = tag_uints(bytes, little, tr)?
+            if keys.len() >= 4u64 {
+                let nkeys = keys[3]
+                let ki: u64 = 0u64
+                while ki < nkeys && 4u64 + ki * 4u64 + 3u64 < keys.len() {
+                    let base = 4u64 + ki * 4u64
+                    let key_id = keys[base]
+                    let loc = keys[base + 1u64]
+                    let val = keys[base + 3u64]
+                    if loc == 0u64 {
+                        if key_id == 1024u64 { model_type = val }
+                        if key_id == 2048u64 { geographic_code = val }
+                        if key_id == 3072u64 { projected_code = val }
+                    }
+                    ki += 1u64
+                }
+            }
+        },
+        .None => {},
+    }
+    if has_geokeys {
+        if projected_code > 0u64 && projected_code != 32767u64 && projected_code <= 4_294_967_295u64 {
+            crs = Crs.epsg_code(projected_code.to_u32())
+        } else if geographic_code > 0u64 && geographic_code != 32767u64 && geographic_code <= 4_294_967_295u64 {
+            crs = Crs.epsg_code(geographic_code.to_u32())
+        } else {
+            // User-defined CRS: preserve a descriptive WKT marker.
+            let name = geo_name_from_ascii(geo_ascii)
+            let wkt = "PROJCS[\"${name}\"]"
+            crs = Crs { epsg: -1i64, wkt, geographic: model_type == 2u64 }
+        }
+    }
+    let nodata: Option<f64> = .None
+    match find_tag(bytes, little, es, count, 42113u16)? {
+        .Some(tr) => {
+            let raw = tag_bytes(bytes, tr)
+            let text = ascii_from_nul(raw)
+            if text.len() > 0u64 {
+                let parsed: Option<f64> = try { Option.Some(parse_float_token(text)?) } catch {
+                    ShedError.Parse { .. } => Option.None,
+                    _ => Option.None,
+                }
+                match parsed {
+                    .Some(v) => { nodata = .Some(v) },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    let ycbcr_subsampling: [u64; 2] = [2u64, 2u64]
+    match find_tag(bytes, little, es, count, 530u16)? {
+        .Some(tr) => {
+            if tr.count.to_u64() >= 2u64 {
+                ycbcr_subsampling[0] = tag_uint(bytes, little, tr, 0u64)?
+                ycbcr_subsampling[1] = tag_uint(bytes, little, tr, 1u64)?
+            }
+        },
+        .None => {},
+    }
+    let jpeg_tables: Vec<u8> = []
+    let has_jpeg_tables = false
+    match find_tag(bytes, little, es, count, 347u16)? {
+        .Some(tr) => {
+            jpeg_tables = tag_bytes(bytes, tr)
+            has_jpeg_tables = jpeg_tables.len() > 0u64
+        },
+        .None => {},
+    }
+    (TiffHeader {
+        little, width, height, samples, bits, sample_format, dtype,
+        compression, photometric, planar, predictor,
+        tile_width, tile_height, tile_offsets, tile_counts,
+        strip_offsets, strip_counts, rows_per_strip,
+        affine, crs, nodata, ycbcr_subsampling, jpeg_tables, has_jpeg_tables,
+    })
+}
+
+priv fn geo_name_from_ascii(raw: Vec<u8>) -> str {
+    let text = ascii_from_nul(raw)
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        if text.byte(i) == 124u8 { return text[0u64..i].clone() }
+        i += 1u64
+    }
+    if n == 0u64 { "unnamed" } else { text }
+}
+
+priv fn ascii_from_nul(raw: Vec<u8>) -> str {
+    let buf: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b == 0u8 { i = raw.len() } else { buf.push(b); i += 1u64 }
+    }
+    try { std.text.from_utf8(buf)? } catch { _ => "unnamed" }
+}
+
+// ---- Chunk decompression ----
+
+priv fn packbits_decode(input: [u8], limit: u64) -> Vec<u8> fails { ShedError } {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    let n = input.len()
+    while i < n {
+        let c = input[i].to_i16()
+        i += 1u64
+        if c >= 0i16 {
+            let count = c.to_u64() + 1u64
+            if i + count > n { fail ShedError.Parse("truncated PackBits data") }
+            let k: u64 = 0u64
+            while k < count {
+                if out.len() >= limit { fail ShedError.BadInput("PackBits output exceeds limit") }
+                out.push(input[i + k])
+                k += 1u64
+            }
+            i += count
+        } else if c >= -127i16 {
+            if i >= n { fail ShedError.Parse("truncated PackBits data") }
+            let count = (1i16 - c).to_u64()
+            let b = input[i]
+            i += 1u64
+            let k: u64 = 0u64
+            while k < count {
+                if out.len() >= limit { fail ShedError.BadInput("PackBits output exceeds limit") }
+                out.push(b)
+                k += 1u64
+            }
+        } else {
+            // -128 is a no-op.
+        }
+    }
+    out
+}
+
+priv fn decompress_chunk(
+    chunk: [u8], hdr: TiffHeader, expected: u64, is_jpeg: bool,
+) -> Vec<u8> fails { ShedError } {
+    if is_jpeg { return chunk.to_vec() }
+    if hdr.compression == 1u64 { return chunk.to_vec() }
+    let limit = if expected > 0u64 { expected * 4u64 + 1_048_576u64 } else { 536_870_912u64 }
+    if hdr.compression == 5u64 {
+        return lzw_decode(chunk, limit)?
+    }
+    if hdr.compression == 8u64 || hdr.compression == 32946u64 {
+        let opts = std.compress.deflate.Options.default()
+        let raw = try { std.compress.deflate.inflate_zlib(chunk, opts)? } catch {
+            _ => fail ShedError.Parse("TIFF Deflate decompression failed"),
+        }
+        return raw
+    }
+    if hdr.compression == 32773u64 {
+        return packbits_decode(chunk, limit)?
+    }
+    fail ShedError.Unsupported("unsupported TIFF compression ${hdr.compression}")
+}
+
+priv fn sample_raw_at(bytes: [u8], off: u64, bps: u64, little: bool) -> u64 fails { ShedError } {
+    if bps == 1u64 { return read_u8_at(bytes, off)?.to_u64() }
+    if bps == 2u64 { return read_u16_at(bytes, off, little)?.to_u64() }
+    if bps == 4u64 { return read_u32_at(bytes, off, little)?.to_u64() }
+    read_u64_at(bytes, off, little)?
+}
+
+priv fn store_raw_at(mut bytes: Vec<u8>, off: u64, value: u64, bps: u64, little: bool) {
+    if bps == 1u64 {
+        bytes[off] = (value & 255u64).to_u8()
+    } else if bps == 2u64 {
+        let v = (value & 65_535u64).to_u16()
+        if little {
+            bytes[off] = (v & 255u16).to_u8()
+            bytes[off + 1u64] = ((v >> 8u16) & 255u16).to_u8()
+        } else {
+            bytes[off] = ((v >> 8u16) & 255u16).to_u8()
+            bytes[off + 1u64] = (v & 255u16).to_u8()
+        }
+    } else if bps == 4u64 {
+        let v = (value & 4_294_967_295u64).to_u32()
+        if little {
+            bytes[off] = (v & 255u32).to_u8()
+            bytes[off + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+            bytes[off + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+            bytes[off + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+        } else {
+            bytes[off] = ((v >> 24u32) & 255u32).to_u8()
+            bytes[off + 1u64] = ((v >> 16u32) & 255u32).to_u8()
+            bytes[off + 2u64] = ((v >> 8u32) & 255u32).to_u8()
+            bytes[off + 3u64] = (v & 255u32).to_u8()
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < 8u64 {
+            let sh = if little { i * 8u64 } else { (7u64 - i) * 8u64 }
+            bytes[off + i] = ((value >> sh) & 255u64).to_u8()
+            i += 1u64
+        }
+    }
+}
+
+priv fn apply_predictor2(
+    raw_in: Vec<u8>, width: u64, rows: u64, spp: u64, bps: u64, little: bool,
+) -> Vec<u8> fails { ShedError } {
+    let raw = raw_in.clone()
+    let mask: u64 = if bps == 1u64 { 255u64 } else if bps == 2u64 { 65_535u64 }
+        else if bps == 4u64 { 4_294_967_295u64 } else { 0xffff_ffff_ffff_ffffu64 }
+    let stride = if spp == 0u64 { 1u64 } else { spp }
+    let r: u64 = 0u64
+    while r < rows {
+        let c: u64 = 1u64
+        while c < width {
+            let s: u64 = 0u64
+            while s < stride {
+                let cur_idx = (r * width + c) * stride + s
+                let prev_idx = (r * width + (c - 1u64)) * stride + s
+                let cur_off = cur_idx * bps
+                let prev_off = prev_idx * bps
+                let prev_val = sample_raw_at(raw.view_of(), prev_off, bps, little)?
+                let cur_val = sample_raw_at(raw.view_of(), cur_off, bps, little)?
+                store_raw_at(mut raw, cur_off, (cur_val + prev_val) & mask, bps, little)
+                s += 1u64
+            }
+            c += 1u64
+        }
+        r += 1u64
+    }
+    raw
+}
+
+priv fn sample_to_f64(raw: [u8], off: u64, bits: u64, fmt: u64, little: bool) -> f64 fails { ShedError } {
+    if bits == 8u64 {
+        let u = read_u8_at(raw, off)?.to_u64()
+        if fmt == 2u64 {
+            if u >= 128u64 { return (u.to_f64()) - 256.0 }
+            return u.to_f64()
+        }
+        if fmt == 3u64 { return read_u8_at(raw, off)?.to_f64() }
+        return u.to_f64()
+    }
+    if bits == 16u64 {
+        let u = read_u16_at(raw, off, little)?.to_u64()
+        if fmt == 2u64 {
+            if u >= 32_768u64 { return u.to_f64() - 65_536.0 }
+        }
+        return u.to_f64()
+    }
+    if bits == 32u64 {
+        let u = read_u32_at(raw, off, little)?.to_u64()
+        if fmt == 3u64 { return std.f32.from_bits(u.to_u32()).to_f64() }
+        if fmt == 2u64 {
+            if u >= 2_147_483_648u64 { return u.to_f64() - 4_294_967_296.0 }
+        }
+        return u.to_f64()
+    }
+    let u = read_u64_at(raw, off, little)?
+    if fmt == 3u64 { return std.f64.from_bits(u) }
+    if fmt == 2u64 {
+        if u >= 9_223_372_036_854_775_808u64 {
+            let mag = (u ^ 0xffff_ffff_ffff_ffffu64) + 1u64
+            return -mag.to_f64()
+        }
+    }
+    u.to_f64()
+}
+
+/// Decode one band (1-based) of a parsed TIFF into a row-major f64 array.
+pub fn tiff_decode_band(bytes: [u8], hdr: TiffHeader, band: u64) -> Vec<f64> fails { ShedError } {
+    if band == 0u64 || band > hdr.samples { fail ShedError.BadInput("band index out of range") }
+    let width = hdr.width
+    let height = hdr.height
+    let n = width * height
+    if n > 200_000_000u64 { fail ShedError.BadInput("raster too large") }
+    let out: Vec<f64> = Vec.filled(n, 0.0)
+    let bps = hdr.bits / 8u64
+    if bps == 0u64 { fail ShedError.Unsupported("unsupported TIFF bit depth") }
+    let chunky_spp = if hdr.planar == 1u64 { hdr.samples } else { 1u64 }
+    let is_jpeg = hdr.compression == 7u64
+    if hdr.tile_offsets.len() > 0u64 {
+        if hdr.tile_width == 0u64 || hdr.tile_height == 0u64 { fail ShedError.Parse("missing tile dimensions") }
+        let tw = hdr.tile_width
+        let th = hdr.tile_height
+        let across = (width + tw - 1u64) / tw
+        let down = (height + th - 1u64) / th
+        let per_plane = across * down
+        let plane = if hdr.planar == 2u64 { band - 1u64 } else { 0u64 }
+        if hdr.tile_offsets.len() < (plane + 1u64) * per_plane {
+            fail ShedError.Parse("tile offset table shorter than expected")
+        }
+        let expected = tw * th * chunky_spp * bps
+        let ty: u64 = 0u64
+        while ty < down {
+            let tx: u64 = 0u64
+            while tx < across {
+                let ti = plane * per_plane + ty * across + tx
+                let off = hdr.tile_offsets[ti]
+                let cnt = if ti < hdr.tile_counts.len() { hdr.tile_counts[ti] } else { 0u64 }
+                if off > bytes.len() || cnt > bytes.len() - off {
+                    fail ShedError.Parse("tile extends beyond TIFF bytes")
+                }
+                let chunk = bytes[off..off + cnt].clone()
+                if is_jpeg {
+                    let tile = jpeg_decode_tile(chunk, hdr.jpeg_tables.view_of(), hdr.has_jpeg_tables)?
+                    if tile.width != tw || tile.height != th {
+                        // tolerate JPEG tile dimensions matching expected tile
+                    }
+                    let ly: u64 = 0u64
+                    while ly < th {
+                        let row = ty * th + ly
+                        if row < height {
+                            let lx: u64 = 0u64
+                            while lx < tw {
+                                let col = tx * tw + lx
+                                if col < width {
+                                    let ch = band - 1u64
+                                    if ch < tile.channels && lx < tile.width && ly < tile.height {
+                                        out[row * width + col] = tile.pixels[(ly * tile.width + lx) * tile.channels + ch].to_f64()
+                                    }
+                                }
+                                lx += 1u64
+                            }
+                        }
+                        ly += 1u64
+                    }
+                } else {
+                    let raw = decompress_chunk(chunk, hdr, expected, false)?
+                    if raw.len() < expected {
+                        fail ShedError.Parse("decompressed tile shorter than expected")
+                    }
+                    if hdr.predictor == 2u64 {
+                        raw = apply_predictor2(raw, tw, th, chunky_spp, bps, hdr.little)?
+                    }
+                    let ly: u64 = 0u64
+                    while ly < th {
+                        let row = ty * th + ly
+                        if row < height {
+                            let lx: u64 = 0u64
+                            while lx < tw {
+                                let col = tx * tw + lx
+                                if col < width {
+                                    let sample_idx = if hdr.planar == 2u64 {
+                                        ly * tw + lx
+                                    } else {
+                                        (ly * tw + lx) * chunky_spp + (band - 1u64)
+                                    }
+                                    let soff = sample_idx * bps
+                                    out[row * width + col] = sample_to_f64(raw.view_of(), soff, hdr.bits, hdr.sample_format, hdr.little)?
+                                }
+                                lx += 1u64
+                            }
+                        }
+                        ly += 1u64
+                    }
+                }
+                tx += 1u64
+            }
+            ty += 1u64
+        }
+    } else {
+        let rps = if hdr.rows_per_strip == 0u64 { height } else { hdr.rows_per_strip }
+        let strips_per_plane = (height + rps - 1u64) / rps
+        let plane = if hdr.planar == 2u64 { band - 1u64 } else { 0u64 }
+        if hdr.strip_offsets.len() < (plane + 1u64) * strips_per_plane {
+            fail ShedError.Parse("strip offset table shorter than expected")
+        }
+        let sr: u64 = 0u64
+        while sr < strips_per_plane {
+            let row0 = sr * rps
+            let rows = std.f64.min(rps.to_f64(), (height - row0).to_f64()).to_u64()
+            let si = plane * strips_per_plane + sr
+            let off = hdr.strip_offsets[si]
+            let cnt = if si < hdr.strip_counts.len() { hdr.strip_counts[si] } else { 0u64 }
+            if off > bytes.len() || cnt > bytes.len() - off {
+                fail ShedError.Parse("strip extends beyond TIFF bytes")
+            }
+            let chunk = bytes[off..off + cnt].clone()
+            let expected = width * rows * chunky_spp * bps
+            let raw = decompress_chunk(chunk, hdr, expected, is_jpeg)?
+            if raw.len() < expected { fail ShedError.Parse("decompressed strip shorter than expected") }
+            if hdr.predictor == 2u64 {
+                raw = apply_predictor2(raw, width, rows, chunky_spp, bps, hdr.little)?
+            }
+            let ly: u64 = 0u64
+            while ly < rows {
+                let col: u64 = 0u64
+                while col < width {
+                    let sample_idx = if hdr.planar == 2u64 {
+                        ly * width + col
+                    } else {
+                        (ly * width + col) * chunky_spp + (band - 1u64)
+                    }
+                    let soff = sample_idx * bps
+                    out[(row0 + ly) * width + col] = sample_to_f64(raw.view_of(), soff, hdr.bits, hdr.sample_format, hdr.little)?
+                    col += 1u64
+                }
+                ly += 1u64
+            }
+            sr += 1u64
+        }
+    }
+    out
+}
+
+// ---- Writer ----
+
+priv fn align8(n: u64) -> u64 {
+    let rem = n % 8u64
+    if rem == 0u64 { n } else { n + (8u64 - rem) }
+}
+
+priv fn encode_raster_bytes(r: Raster) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(r.data.len() * 4u64)
+    match r.dtype {
+        Dtype.U8 => {
+            for v in r.data { out.push(cast_value(v, Dtype.U8).to_u8()) }
+        },
+        Dtype.I16 => {
+            for v in r.data {
+                let u = cast_value(v, Dtype.I16).to_i16().to_u16()
+                out.push((u & 255u16).to_u8())
+                out.push(((u >> 8u16) & 255u16).to_u8())
+            }
+        },
+        Dtype.U16 => {
+            for v in r.data {
+                let u = cast_value(v, Dtype.U16).to_u16()
+                out.push((u & 255u16).to_u8())
+                out.push(((u >> 8u16) & 255u16).to_u8())
+            }
+        },
+        Dtype.U32 => {
+            for v in r.data {
+                let u = cast_value(v, Dtype.U32).to_u32()
+                let i: u64 = 0u64
+                while i < 4u64 {
+                    let sh = (i * 8u64).to_u32()
+                    out.push(((u >> sh) & 255u32).to_u8())
+                    i += 1u64
+                }
+            }
+        },
+        Dtype.I32 => {
+            for v in r.data {
+                let u = cast_value(v, Dtype.I32).to_i32().to_u32()
+                let i: u64 = 0u64
+                while i < 4u64 {
+                    let sh = (i * 8u64).to_u32()
+                    out.push(((u >> sh) & 255u32).to_u8())
+                    i += 1u64
+                }
+            }
+        },
+        Dtype.F32 => {
+            for v in r.data {
+                let u = std.f32.to_bits(v.to_f32())
+                let i: u64 = 0u64
+                while i < 4u64 {
+                    let sh = (i * 8u64).to_u32()
+                    out.push(((u >> sh) & 255u32).to_u8())
+                    i += 1u64
+                }
+            }
+        },
+        Dtype.I64 => {
+            for v in r.data {
+                let u = cast_value(v, Dtype.I64).to_i64().to_u64()
+                let i: u64 = 0u64
+                while i < 8u64 {
+                    let sh = i * 8u64
+                    out.push(((u >> sh) & 255u64).to_u8())
+                    i += 1u64
+                }
+            }
+        },
+        Dtype.F64 => {
+            for v in r.data {
+                let u = std.f64.to_bits(v)
+                let i: u64 = 0u64
+                while i < 8u64 {
+                    let sh = i * 8u64
+                    out.push(((u >> sh) & 255u64).to_u8())
+                    i += 1u64
+                }
+            }
+        },
+        Dtype.Bool => {
+            for v in r.data { out.push(if v != 0.0 { 1u8 } else { 0u8 }) }
+        },
+    }
+    out
+}
+
+priv fn dtype_layout(d: Dtype) -> (u16, u16) {
+    match d {
+        Dtype.U8 | Dtype.Bool => (8u16, 1u16),
+        Dtype.U16 => (16u16, 1u16),
+        Dtype.I16 => (16u16, 2u16),
+        Dtype.U32 => (32u16, 1u16),
+        Dtype.I32 => (32u16, 2u16),
+        Dtype.F32 => (32u16, 3u16),
+        Dtype.I64 => (64u16, 2u16),
+        Dtype.F64 => (64u16, 3u16),
+    }
+}
+
+priv fn push_entry(mut w: std.bytes.Writer, tag: u16, typ: u16, count: u32, value: u32) {
+    w.push_u16_le(tag)
+    w.push_u16_le(typ)
+    w.push_u32_le(count)
+    w.push_u32_le(value)
+}
+
+priv fn push_f64_le(mut w: std.bytes.Writer, v: f64) {
+    w.push_u64_le(std.f64.to_bits(v))
+}
+
+priv fn append_sample(mut out: Vec<u8>, v: f64, d: Dtype) {
+    match d {
+        Dtype.U8 => { out.push(cast_value(v, Dtype.U8).to_u8()) },
+        Dtype.I16 => {
+            let u = cast_value(v, Dtype.I16).to_i16().to_u16()
+            out.push((u & 255u16).to_u8()); out.push(((u >> 8u16) & 255u16).to_u8())
+        },
+        Dtype.U16 => {
+            let u = cast_value(v, Dtype.U16).to_u16()
+            out.push((u & 255u16).to_u8()); out.push(((u >> 8u16) & 255u16).to_u8())
+        },
+        Dtype.U32 => {
+            let u = cast_value(v, Dtype.U32).to_u32()
+            let i: u64 = 0u64
+            while i < 4u64 { out.push(((u >> (i * 8u64).to_u32()) & 255u32).to_u8()); i += 1u64 }
+        },
+        Dtype.I32 => {
+            let u = cast_value(v, Dtype.I32).to_i32().to_u32()
+            let i: u64 = 0u64
+            while i < 4u64 { out.push(((u >> (i * 8u64).to_u32()) & 255u32).to_u8()); i += 1u64 }
+        },
+        Dtype.F32 => {
+            let u = std.f32.to_bits(v.to_f32())
+            let i: u64 = 0u64
+            while i < 4u64 { out.push(((u >> (i * 8u64).to_u32()) & 255u32).to_u8()); i += 1u64 }
+        },
+        Dtype.I64 => {
+            let u = cast_value(v, Dtype.I64).to_i64().to_u64()
+            let i: u64 = 0u64
+            while i < 8u64 { out.push(((u >> (i * 8u64)) & 255u64).to_u8()); i += 1u64 }
+        },
+        Dtype.F64 => {
+            let u = std.f64.to_bits(v)
+            let i: u64 = 0u64
+            while i < 8u64 { out.push(((u >> (i * 8u64)) & 255u64).to_u8()); i += 1u64 }
+        },
+        Dtype.Bool => { out.push(if v != 0.0 { 1u8 } else { 0u8 }) },
+    }
+}
+
+/// Write a classic little-endian tiled GeoTIFF (single- or multi-band chunky) with optional
+/// LZW/Deflate compression. `compress` is case-insensitive: "", "none", "lzw", "deflate".
+pub fn write_geotiff_bytes(
+    r: Raster, tile_w_req: u64, tile_h_req: u64, compress: str, nodata_override: Option<f64>,
+) -> Vec<u8> fails { ShedError } {
+    let bands = r.bands
+    let tw = if tile_w_req == 0u64 { 256u64 } else { tile_w_req }
+    let th = if tile_h_req == 0u64 { 256u64 } else { tile_h_req }
+    if tw % 16u64 != 0u64 || th % 16u64 != 0u64 {
+        fail ShedError.BadInput("blockxsize and blockysize must be multiples of 16 for tiled GeoTIFF")
+    }
+    let cl = ascii_lower(compress.trim())
+    let compression: u16 = if cl == "" || cl == "none" || cl == "raw" { 1u16 }
+        else if cl == "lzw" { 5u16 }
+        else if cl == "deflate" || cl == "zip" { 8u16 }
+        else { fail ShedError.Unsupported("unsupported GeoTIFF compression: ${compress}") }
+    let (bits, format) = dtype_layout(r.dtype)
+    let rows = r.vf.rows
+    let cols = r.vf.cols
+    let mn = rows * cols
+    let across = (cols + tw - 1u64) / tw
+    let down = (rows + th - 1u64) / th
+    let ntiles = across * down
+    // Build interleaved tile payloads (chunky SamplesPerPixel = bands).
+    let tile_bytes: Vec<u64> = []
+    let tile_raw_bytes: Vec<u8> = []
+    let ty: u64 = 0u64
+    while ty < down {
+        let tx: u64 = 0u64
+        while tx < across {
+            let raw: Vec<u8> = Vec.with_capacity<u8>(tw * th * bands * (bits.to_u64() / 8u64))
+            let ly: u64 = 0u64
+            while ly < th {
+                let lx: u64 = 0u64
+                while lx < tw {
+                    let rr = ty * th + ly
+                    let cc = tx * tw + lx
+                    let b: u64 = 0u64
+                    while b < bands {
+                        let v = if rr < rows && cc < cols { r.data[b * mn + rr * cols + cc] } else { 0.0 }
+                        append_sample(mut raw, v, r.dtype)
+                        b += 1u64
+                    }
+                    lx += 1u64
+                }
+                ly += 1u64
+            }
+            let payload: Vec<u8> = if compression == 5u16 {
+                lzw_encode(raw.view_of())
+            } else if compression == 8u16 {
+                std.compress.deflate.deflate_zlib(raw.view_of())
+            } else {
+                raw
+            }
+            tile_bytes.push(payload.len())
+            for b in payload { tile_raw_bytes.push(b) }
+            tx += 1u64
+        }
+        ty += 1u64
+    }
+    let t = r.vf.affine
+    let north_up = t.b == 0.0 && t.d == 0.0 && t.a > 0.0 && t.e < 0.0
+    let epsg = r.vf.crs.epsg
+    let has_epsg = epsg > 0i64 && epsg <= 4_294_967_295i64
+    let geographic = r.vf.crs.geographic
+    let geokeys: Vec<u16> = []
+    if has_epsg {
+        geokeys.push(1u16); geokeys.push(1u16); geokeys.push(0u16); geokeys.push(4u16)
+        geokeys.push(1024u16); geokeys.push(0u16); geokeys.push(1u16); geokeys.push(if geographic { 2u16 } else { 1u16 })
+        geokeys.push(1025u16); geokeys.push(0u16); geokeys.push(1u16); geokeys.push(1u16)
+        if geographic {
+            geokeys.push(2048u16); geokeys.push(0u16); geokeys.push(1u16); geokeys.push(epsg.to_u16())
+            geokeys.push(2054u16); geokeys.push(0u16); geokeys.push(1u16); geokeys.push(9102u16)
+        } else {
+            geokeys.push(3072u16); geokeys.push(0u16); geokeys.push(1u16); geokeys.push(epsg.to_u16())
+            geokeys.push(3076u16); geokeys.push(0u16); geokeys.push(1u16); geokeys.push(9001u16)
+        }
+    }
+    let nd = match nodata_override { .Some(v) => v, .None => r.vf.nodata }
+    let has_nodata = true
+    let nodata_ascii: Vec<u8> = {
+        let s = if std.f64.is_nan(nd) { "nan".clone() }
+            else if (r.dtype.is_integer() || r.dtype == Dtype.Bool) && std.f64.is_finite(nd) && std.f64.floor(nd) == nd {
+                format_i64_value(nd)
+            } else {
+                format_f64_short(nd)
+            }
+        let b = std.bytes.of_str(s)
+        b.push_byte(0u8)
+        b
+    }
+    let has_geokeys = geokeys.len() > 0u64
+    let nodata_inline = has_nodata && nodata_ascii.len() <= 4u64
+    let nodata_inline_val: u32 = if nodata_inline {
+        let padded: Vec<u8> = Vec.filled(4u64, 0u8)
+        let ni: u64 = 0u64
+        while ni < nodata_ascii.len() { padded[ni] = nodata_ascii[ni]; ni += 1u64 }
+        std.bytes.load_u32_le(padded.view_of(), 0u64)
+    } else { 0u32 }
+    let geo_entries: u64 = if north_up { 2u64 } else { 1u64 }
+    let n_entries: u64 = 13u64 + geo_entries + (if has_geokeys { 1u64 } else { 0u64 }) + (if has_nodata { 1u64 } else { 0u64 })
+    let ifd_end = 8u64 + 2u64 + n_entries * 12u64 + 4u64
+    let cursor = align8(ifd_end)
+    let scale_off = cursor
+    let tie_off = scale_off + 24u64
+    let trans_off = cursor
+    if north_up { cursor += 24u64 + 48u64 } else { cursor += 128u64 }
+    let geokey_off = cursor
+    if has_geokeys { cursor += geokeys.len() * 2u64 }
+    let nodata_off = cursor
+    if has_nodata { cursor += nodata_ascii.len() }
+    let bits_off = cursor
+    if bands > 2u64 { cursor += bands * 2u64 }
+    let format_off = cursor
+    if bands > 2u64 { cursor += bands * 2u64 }
+    let offsets_off = align8(cursor)
+    cursor = offsets_off + ntiles * 4u64
+    let counts_off = align8(cursor)
+    cursor = counts_off + ntiles * 4u64
+    let data_off = align8(cursor)
+    // Tile offsets: relative to start of payload area.
+    let tile_off_abs: Vec<u64> = []
+    let poff = data_off
+    let ti: u64 = 0u64
+    while ti < ntiles {
+        tile_off_abs.push(poff)
+        poff += tile_bytes[ti]
+        ti += 1u64
+    }
+    let w = std.bytes.Writer.with_capacity(poff)
+    w.push_u8(73u8); w.push_u8(73u8); w.push_u16_le(42u16); w.push_u32_le(8u32)
+    w.push_u16_le(n_entries.to_u16())
+    // tags sorted ascending
+    push_entry(mut w, 256u16, 4u16, 1u32, cols.to_u32())
+    push_entry(mut w, 257u16, 4u16, 1u32, rows.to_u32())
+    if bands <= 2u64 {
+        let bv: u32 = if bands == 1u64 { bits.to_u32() } else { bits.to_u32() | (bits.to_u32() << 16u32) }
+        push_entry(mut w, 258u16, 3u16, bands.to_u32(), bv)
+    } else {
+        push_entry(mut w, 258u16, 3u16, bands.to_u32(), bits_off.to_u32())
+    }
+    push_entry(mut w, 259u16, 3u16, 1u32, compression.to_u32())
+    push_entry(mut w, 262u16, 3u16, 1u32, if bands == 3u64 { 2u32 } else { 1u32 })
+    push_entry(mut w, 277u16, 3u16, 1u32, bands.to_u32())
+    push_entry(mut w, 284u16, 3u16, 1u32, 1u32)
+    push_entry(mut w, 317u16, 3u16, 1u32, 1u32)
+    push_entry(mut w, 322u16, 4u16, 1u32, tw.to_u32())
+    push_entry(mut w, 323u16, 4u16, 1u32, th.to_u32())
+    if ntiles == 1u64 {
+        push_entry(mut w, 324u16, 4u16, 1u32, tile_off_abs[0].to_u32())
+        push_entry(mut w, 325u16, 4u16, 1u32, tile_bytes[0].to_u32())
+    } else {
+        push_entry(mut w, 324u16, 4u16, ntiles.to_u32(), offsets_off.to_u32())
+        push_entry(mut w, 325u16, 4u16, ntiles.to_u32(), counts_off.to_u32())
+    }
+    if bands <= 2u64 {
+        let fv: u32 = if bands == 1u64 { format.to_u32() } else { format.to_u32() | (format.to_u32() << 16u32) }
+        push_entry(mut w, 339u16, 3u16, bands.to_u32(), fv)
+    } else {
+        push_entry(mut w, 339u16, 3u16, bands.to_u32(), format_off.to_u32())
+    }
+    if north_up {
+        push_entry(mut w, 33550u16, 12u16, 3u32, scale_off.to_u32())
+        push_entry(mut w, 33922u16, 12u16, 6u32, tie_off.to_u32())
+    } else {
+        push_entry(mut w, 34264u16, 12u16, 16u32, trans_off.to_u32())
+    }
+    if has_geokeys {
+        push_entry(mut w, 34735u16, 3u16, geokeys.len().to_u32(), geokey_off.to_u32())
+    }
+    if has_nodata {
+        let ndv: u32 = if nodata_inline { nodata_inline_val } else { nodata_off.to_u32() }
+        push_entry(mut w, 42113u16, 2u16, nodata_ascii.len().to_u32(), ndv)
+    }
+    w.push_u32_le(0u32)
+    while w.len() < align8(ifd_end) { w.push_u8(0u8) }
+    if north_up {
+        push_f64_le(mut w, t.a)
+        push_f64_le(mut w, -t.e)
+        push_f64_le(mut w, 0.0)
+        push_f64_le(mut w, 0.0)
+        push_f64_le(mut w, 0.0)
+        push_f64_le(mut w, 0.0)
+        push_f64_le(mut w, t.c)
+        push_f64_le(mut w, t.f)
+        push_f64_le(mut w, 0.0)
+    } else {
+        push_f64_le(mut w, t.a); push_f64_le(mut w, t.b); push_f64_le(mut w, 0.0); push_f64_le(mut w, t.c)
+        push_f64_le(mut w, t.d); push_f64_le(mut w, t.e); push_f64_le(mut w, 0.0); push_f64_le(mut w, t.f)
+        push_f64_le(mut w, 0.0); push_f64_le(mut w, 0.0); push_f64_le(mut w, 1.0); push_f64_le(mut w, 0.0)
+        push_f64_le(mut w, 0.0); push_f64_le(mut w, 0.0); push_f64_le(mut w, 0.0); push_f64_le(mut w, 1.0)
+    }
+    if has_geokeys {
+        for k in geokeys { w.push_u16_le(k) }
+    }
+    if has_nodata { w.push_bytes(nodata_ascii.view_of()) }
+    if bands > 2u64 {
+        let bi: u64 = 0u64
+        while bi < bands { w.push_u16_le(bits); bi += 1u64 }
+        let fi: u64 = 0u64
+        while fi < bands { w.push_u16_le(format); fi += 1u64 }
+    }
+    while w.len() < offsets_off { w.push_u8(0u8) }
+    for o in tile_off_abs { w.push_u32_le(o.to_u32()) }
+    while w.len() < counts_off { w.push_u8(0u8) }
+    for c in tile_bytes { w.push_u32_le(c.to_u32()) }
+    while w.len() < data_off { w.push_u8(0u8) }
+    w.push_bytes(tile_raw_bytes.view_of())
+    w.into_vec()
+}

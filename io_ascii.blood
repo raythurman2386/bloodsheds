@@ -1,0 +1,274 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bloodsheds contributors
+// SPDX-FileCopyrightText: Copyright (c) 2016 Matt Bartos and pysheds contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// ASCII grid reader/writer matching `pysheds.io.read_ascii` / `to_ascii`.
+///
+/// Pure core functions take the file contents as text (the CLI host owns filesystem I/O).
+namespace bloodsheds
+
+pub struct ReadAsciiOptions {
+    pub skiprows: u64
+    pub mask: Option<Vec<u8>>
+    pub crs: Crs
+    pub xll: str
+    pub yll: str
+    pub metadata: Metadata
+    pub dtype: Dtype
+    pub delimiter: str
+    pub comments: str
+}
+
+pub fn ReadAsciiOptions.default() -> ReadAsciiOptions {
+    ReadAsciiOptions {
+        skiprows: 6u64,
+        mask: .None,
+        crs: init(),
+        xll: "lower",
+        yll: "lower",
+        metadata: Metadata.default(),
+        dtype: Dtype.F64,
+        delimiter: "",
+        comments: "#",
+    }
+}
+
+pub struct WriteAsciiOptions {
+    pub target_view: Option<ViewFinder>
+    pub delimiter: str
+    pub fmt: str
+    pub interpolation: Interpolation
+    pub apply_input_mask: bool
+    pub apply_output_mask: bool
+    pub inherit_nodata: bool
+    pub affine: Option<Affine>
+    pub shape: Option<(u64, u64)>
+    pub crs: Option<Crs>
+    pub mask: Option<Vec<u8>>
+    pub nodata: Option<f64>
+    pub dtype: Option<Dtype>
+    pub inherit_metadata: bool
+    pub new_metadata: Option<Metadata>
+}
+
+pub fn WriteAsciiOptions.default() -> WriteAsciiOptions {
+    WriteAsciiOptions {
+        target_view: .None,
+        delimiter: " ",
+        fmt: "",
+        interpolation: .Nearest,
+        apply_input_mask: false,
+        apply_output_mask: true,
+        inherit_nodata: true,
+        affine: .None,
+        shape: .None,
+        crs: .None,
+        mask: .None,
+        nodata: .None,
+        dtype: .None,
+        inherit_metadata: true,
+        new_metadata: .None,
+    }
+}
+
+fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_ws(s.byte(i)) { i += 1u64 }
+        if i >= n { i = n } else {
+            let start = i
+            while i < n && !is_ws(s.byte(i)) { i += 1u64 }
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+fn split_delim(s: str, delim: str) -> Vec<str> {
+    if delim.len() == 0u64 { return split_ws(s) }
+    let out: Vec<str> = []
+    let n = s.len()
+    let dl = delim.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i + dl <= n {
+        let match_here = true
+        let j: u64 = 0u64
+        while j < dl {
+            if s.byte(i + j) != delim.byte(j) { match_here = false; j = dl } else { j += 1u64 }
+        }
+        if match_here {
+            out.push(s[start..i].clone())
+            i = i + dl
+            start = i
+        } else {
+            i += 1u64
+        }
+    }
+    out.push(s[start..n].clone())
+    out
+}
+
+fn strip_comment(line: str, comments: str) -> str {
+    if comments.len() == 0u64 { return line.trim() }
+    let n = line.len()
+    let cl = comments.len()
+    let i: u64 = 0u64
+    while i + cl <= n {
+        let ok = true
+        let j: u64 = 0u64
+        while j < cl {
+            if line.byte(i + j) != comments.byte(j) { ok = false; j = cl } else { j += 1u64 }
+        }
+        if ok { return line[0u64..i].trim() }
+        i += 1u64
+    }
+    line.trim()
+}
+
+fn header_token(line: str) -> str fails { ShedError } {
+    let toks = split_ws(line)
+    if toks.len() < 2u64 { fail ShedError.Parse("malformed ASCII grid header line") }
+    toks[1].clone()
+}
+
+/// Parse an ESRI ASCII grid from text and return a Raster.
+pub fn read_ascii_text(text: str, opts: ReadAsciiOptions) -> Raster fails { ShedError } {
+    let lines = text.lines()
+    if lines.len() < 6u64 { fail ShedError.Parse("ASCII grid header requires at least 6 lines") }
+    let ncols_i = parse_i64_token(header_token(lines[0])?)?
+    let nrows_i = parse_i64_token(header_token(lines[1])?)?
+    if ncols_i <= 0i64 || nrows_i <= 0i64 {
+        fail ShedError.Parse("ASCII grid dimensions must be positive")
+    }
+    let ncols = ncols_i.to_u64()
+    let nrows = nrows_i.to_u64()
+    let xll = parse_float_token(header_token(lines[2])?)?
+    let yll = parse_float_token(header_token(lines[3])?)?
+    let cellsize = parse_float_token(header_token(lines[4])?)?
+    let nodata_raw = parse_float_token(header_token(lines[5])?)?
+    if !std.f64.is_finite(cellsize) || cellsize == 0.0 {
+        fail ShedError.Parse("ASCII grid cellsize must be finite and nonzero")
+    }
+    let expected = nrows * ncols
+    if expected > 500_000_000u64 { fail ShedError.BadInput("ASCII grid too large") }
+    let vals: Vec<f64> = Vec.with_capacity<f64>(expected)
+    let start_line = if opts.skiprows > lines.len() { lines.len() } else { opts.skiprows }
+    let li = start_line
+    while li < lines.len() {
+        let stripped = strip_comment(lines[li], opts.comments)
+        if stripped.len() > 0u64 {
+            let toks = split_delim(stripped, opts.delimiter)
+            let ti: u64 = 0u64
+            while ti < toks.len() {
+                let tok = toks[ti].trim()
+                if tok.len() > 0u64 {
+                    if vals.len() >= expected {
+                        fail ShedError.Parse("ASCII grid has more values than nrows * ncols")
+                    }
+                    let v = parse_float_token(tok)?
+                    vals.push(cast_value(v, opts.dtype))
+                }
+                ti += 1u64
+            }
+        }
+        li += 1u64
+    }
+    if vals.len() != expected {
+        fail ShedError.Parse("ASCII grid has ${vals.len()} values, expected ${expected}")
+    }
+    let nodata = cast_value(nodata_raw, opts.dtype)
+    let affine = Affine {
+        a: cellsize,
+        b: 0.0,
+        c: xll,
+        d: 0.0,
+        e: -cellsize,
+        f: yll + nrows.to_f64() * cellsize,
+    }
+    let vf = ViewFinder.new(affine, nrows, ncols, opts.mask, nodata, opts.crs)?
+    Raster.new(vals, 1u64, vf, opts.dtype, opts.metadata)?
+}
+
+fn view_opts_from_write(opts: WriteAsciiOptions) -> ViewOptions {
+    let crs_opt: Option<Crs> = match opts.crs {
+        .Some(c) => Option.Some(c.clone()),
+        .None => Option.None,
+    }
+    let mask_opt: Option<Vec<u8>> = match opts.mask {
+        .Some(m) => Option.Some(m.clone()),
+        .None => Option.None,
+    }
+    ViewOptions {
+        target_view: .None,
+        data_view: .None,
+        interpolation: opts.interpolation,
+        apply_input_mask: opts.apply_input_mask,
+        apply_output_mask: opts.apply_output_mask,
+        inherit_nodata: opts.inherit_nodata,
+        affine: opts.affine,
+        shape: opts.shape,
+        crs: crs_opt,
+        mask: mask_opt,
+        nodata: opts.nodata,
+        dtype: opts.dtype,
+        inherit_metadata: opts.inherit_metadata,
+        new_metadata: opts.new_metadata,
+    }
+}
+
+/// Serialize a Raster to an ESRI ASCII grid matching `pysheds.io.to_ascii`.
+pub fn to_ascii_text(data: Raster, target_view: Option<ViewFinder>, opts: WriteAsciiOptions) -> str fails { ShedError } {
+    let tv = match target_view {
+        .Some(v) => v,
+        .None => data.vf.clone(),
+    }
+    let viewed = View.view(data, tv, .Some(data.vf.clone()), view_opts_from_write(opts))?
+    let a = viewed.vf.affine.a
+    let e = viewed.vf.affine.e
+    if std.f64.abs(a) != std.f64.abs(e) {
+        fail ShedError.BadInput("Raster cells must be square.")
+    }
+    let bbox = viewed.vf.bbox()
+    let cellsize = std.f64.abs(a)
+    let header_space = "         "
+    let out = ""
+    out.push("ncols${header_space}${viewed.vf.cols}\n")
+    out.push("nrows${header_space}${viewed.vf.rows}\n")
+    out.push("xllcorner${header_space}${format_f64_short(bbox.0)}\n")
+    out.push("yllcorner${header_space}${format_f64_short(bbox.1)}\n")
+    out.push("cellsize${header_space}${format_f64_short(cellsize)}\n")
+    out.push("NODATA_value${header_space}${format_nodata_text(viewed.vf.nodata, viewed.dtype)}\n")
+    let fmt = opts.fmt.clone()
+    if fmt.len() == 0u64 {
+        if viewed.dtype.is_integer() || viewed.dtype == Dtype.Bool { fmt = "%d" } else { fmt = "%.18e" }
+    }
+    let is_int = viewed.dtype.is_integer() || viewed.dtype == Dtype.Bool
+    let delimiter = if opts.delimiter.len() == 0u64 { " " } else { opts.delimiter.clone() }
+    let r: u64 = 0u64
+    while r < viewed.vf.rows {
+        let c: u64 = 0u64
+        while c < viewed.vf.cols {
+            if c > 0u64 { out.push(delimiter) }
+            let v = viewed.data[r * viewed.vf.cols + c]
+            out.push(format_with_spec(v, fmt, is_int))
+            c += 1u64
+        }
+        out.push("\n")
+        r += 1u64
+    }
+    out
+}
+
+fn format_nodata_text(v: f64, d: Dtype) -> str {
+    if (d.is_integer() || d == Dtype.Bool) && std.f64.is_finite(v) && std.f64.floor(v) == v {
+        format_i64_value(v)
+    } else {
+        format_f64_short(v)
+    }
+}

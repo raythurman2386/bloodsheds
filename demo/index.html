@@ -1,0 +1,147 @@
+<!doctype html>
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 bloodsheds contributors -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bloodsheds — browser demo (zero-import WASM)</title>
+<style>
+  :root { color-scheme: light dark; --fg: #1c2430; --bg: #f5f7fa; --card: #ffffff; --accent: #0b6bcb; --muted: #5a6678; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #e7edf5; --bg: #121821; --card: #1b2430; --accent: #6fb3ff; --muted: #9aa8ba; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 system-ui, -apple-system, Segoe UI, sans-serif; color: var(--fg); background: var(--bg); }
+  main { max-width: 920px; margin: 0 auto; padding: 28px 20px 60px; }
+  h1 { font-size: 1.55rem; margin: 0 0 4px; }
+  p.lead { margin: 0 0 22px; color: var(--muted); }
+  .card { background: var(--card); border: 1px solid color-mix(in srgb, var(--fg) 12%, transparent); border-radius: 12px; padding: 18px; margin-bottom: 16px; }
+  label { display: block; font-weight: 600; margin-bottom: 4px; }
+  .row { display: flex; flex-wrap: wrap; gap: 14px; align-items: end; }
+  .field { flex: 1 1 190px; }
+  select, button, input[type=file] { font: inherit; padding: 8px 10px; border-radius: 8px; border: 1px solid color-mix(in srgb, var(--fg) 22%, transparent); background: var(--bg); color: var(--fg); }
+  button { cursor: pointer; background: var(--accent); color: white; border-color: transparent; font-weight: 600; }
+  button:disabled { opacity: .5; cursor: wait; }
+  pre { margin: 0; padding: 12px; border-radius: 8px; background: color-mix(in srgb, var(--fg) 6%, transparent); overflow: auto; max-height: 300px; font-size: 12.5px; }
+  .status { color: var(--muted); min-height: 1.5em; margin-top: 10px; }
+  a.download { color: var(--accent); font-weight: 600; }
+  .hint { color: var(--muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>bloodsheds</h1>
+  <p class="lead">Pure-Blood hydrology in the browser. The WebAssembly module has <strong>zero imports</strong> and runs entirely offline after loading.</p>
+
+  <section class="card">
+    <div class="row">
+      <div class="field">
+        <label for="routing">Flow routing</label>
+        <select id="routing">
+          <option value="0">D8</option>
+          <option value="1">D∞ (D-infinity)</option>
+          <option value="2">MFD (8-band)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="op">Operation</label>
+        <select id="op">
+          <option value="info">info (JSON)</option>
+          <option value="resolve">resolve flats</option>
+          <option value="flowdir">flow direction</option>
+          <option value="fill">fill depressions</option>
+          <option value="accum">accumulation (needs D8/D∞ flow direction)</option>
+          <option value="tocrs">reproject to EPSG:3083</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="file">Input GeoTIFF (default: bundled DEM)</label>
+        <input id="file" type="file" accept=".tif,.tiff">
+      </div>
+      <div class="field" style="flex:0 0 auto">
+        <button id="run">Run</button>
+      </div>
+    </div>
+    <div id="status" class="status"></div>
+    <p id="download" class="hint"></p>
+  </section>
+
+  <section class="card">
+    <label>Result</label>
+    <pre id="out">Loading wasm and fixture…</pre>
+  </section>
+  <p class="hint">Serve the repository root (<code>python3 -m http.server</code>) so the page can fetch <code>../wasm/bloodsheds.wasm</code> and <code>../fixtures/upstream/dem.tif</code>. Use the Node smoke test for automated verification.</p>
+</main>
+<script src="../wasm/bloodsheds.js"></script>
+<script>
+(async function () {
+  const statusEl = document.getElementById('status');
+  const outEl = document.getElementById('out');
+  const runBtn = document.getElementById('run');
+  const dlEl = document.getElementById('download');
+  let bs = null, demBytes = null, fdirBytes = null, resolvedBytes = null;
+
+  try {
+    const [wasmRes, demRes] = await Promise.all([
+      fetch('../wasm/bloodsheds.wasm'),
+      fetch('../fixtures/upstream/dem.tif')
+    ]);
+    if (!wasmRes.ok || !demRes.ok) throw new Error('failed to fetch wasm or fixture');
+    bs = await bloodsheds.create(wasmRes);
+    demBytes = new Uint8Array(await demRes.arrayBuffer());
+    outEl.textContent = 'Loaded zero-import WASM ABI ' + bs.abiVersion() + '\n' +
+      JSON.stringify(JSON.parse(bs.infoJson(demBytes)), null, 2);
+  } catch (err) {
+    outEl.textContent = 'Load error: ' + (err && err.message || err);
+    runBtn.disabled = true;
+  }
+
+  document.getElementById('file').addEventListener('change', async (ev) => {
+    const f = ev.target.files[0];
+    if (f) { demBytes = new Uint8Array(await f.arrayBuffer()); resolvedBytes = null; fdirBytes = null; }
+  });
+
+  runBtn.addEventListener('click', async () => {
+    if (!bs) return;
+    const op = document.getElementById('op').value;
+    const routing = Number(document.getElementById('routing').value);
+    statusEl.textContent = 'running…';
+    dlEl.textContent = '';
+    runBtn.disabled = true;
+    try {
+      let result, filename = 'result.tif', label = op;
+      if (op === 'info') {
+        result = bs.infoJson(demBytes);
+        outEl.textContent = result;
+        statusEl.textContent = 'done';
+        return;
+      } else if (op === 'resolve') {
+        resolvedBytes = bs.resolveFlats(demBytes, 1e-5, 1000);
+        result = resolvedBytes; filename = 'resolved.tif';
+      } else if (op === 'flowdir') {
+        const input = resolvedBytes || demBytes;
+        fdirBytes = bs.flowdir(input, routing);
+        result = fdirBytes; filename = routing === 0 ? 'fdir_d8.tif' : routing === 1 ? 'fdir_dinf.tif' : 'fdir_mfd.tif';
+      } else if (op === 'fill') {
+        result = bs.fillDepressions(demBytes); filename = 'filled.tif';
+      } else if (op === 'accum') {
+        if (routing === 2) throw new Error('accumulation MFD needs the 8-band MFD API from core/CLI');
+        const fdir = fdirBytes || bs.flowdir(resolvedBytes || demBytes, routing);
+        result = bs.accumulation(fdir, routing, 0, 1); filename = 'accumulation.tif';
+      } else if (op === 'tocrs') {
+        result = bs.toCrs(demBytes, 3083, 0); filename = 'dem_epsg3083.tif';
+      }
+      outEl.textContent = JSON.stringify(JSON.parse(bs.infoJson(result)), null, 2);
+      const url = URL.createObjectURL(new Blob([result], { type: 'image/tiff' }));
+      dlEl.innerHTML = '<a class="download" href="' + url + '" download="' + filename + '">Download ' + filename + ' (' + result.length.toLocaleString() + ' bytes)</a>';
+      statusEl.textContent = label + ' done';
+    } catch (err) {
+      statusEl.textContent = 'error';
+      outEl.textContent = String(err && err.message || err);
+    } finally {
+      runBtn.disabled = false;
+    }
+  });
+})();
+</script>
+</body>
+</html>

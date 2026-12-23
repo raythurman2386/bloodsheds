@@ -1,0 +1,10 @@
+.blood/
+target/
+*.o
+*.so
+*.dylib
+*.wasm.tmp
+examples/out/
+tools/bench/tmp/
+__pycache__/
+*.pyc

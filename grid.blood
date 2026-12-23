@@ -1,0 +1,111 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bloodsheds contributors
+// SPDX-FileCopyrightText: Copyright (c) 2016 Matt Bartos and pysheds contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// `Grid`: pysheds-compatible container and hydrology entry points.
+namespace bloodsheds
+
+pub struct Grid {
+    pub viewfinder: ViewFinder
+}
+
+pub struct GridDefaults {
+    pub affine: Affine
+    pub shape: (u64, u64)
+    pub nodata: f64
+    pub crs: Crs
+}
+
+pub fn Grid.new(viewfinder: Option<ViewFinder>) -> Grid {
+    match viewfinder {
+        .Some(v) => Grid { viewfinder: v.clone() },
+        .None => Grid { viewfinder: ViewFinder.default() },
+    }
+}
+
+pub fn Grid.defaults(g: Grid) -> GridDefaults {
+    GridDefaults {
+        affine: Affine { a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: 1.0, f: 0.0 },
+        shape: (1u64, 1u64),
+        nodata: 0.0,
+        crs: init(),
+    }
+}
+
+pub fn Grid.affine(g: Grid) -> Affine { g.viewfinder.affine }
+pub fn Grid.shape(g: Grid) -> (u64, u64) { (g.viewfinder.rows, g.viewfinder.cols) }
+pub fn Grid.nodata(g: Grid) -> f64 { g.viewfinder.nodata }
+pub fn Grid.crs(g: Grid) -> Crs { g.viewfinder.crs.clone() }
+pub fn Grid.mask(g: Grid) -> Vec<u8> { g.viewfinder.mask.clone() }
+pub fn Grid.bbox(g: Grid) -> (f64, f64, f64, f64) { g.viewfinder.bbox() }
+pub fn Grid.size(g: Grid) -> u64 { g.viewfinder.rows * g.viewfinder.cols }
+pub fn Grid.extent(g: Grid) -> (f64, f64, f64, f64) { g.viewfinder.extent() }
+
+pub fn Grid.set_affine(mut g: Grid, a: Affine) -> () {
+    g.viewfinder.affine = a
+}
+
+pub fn Grid.set_nodata(mut g: Grid, v: f64) -> () {
+    g.viewfinder.nodata = v
+}
+
+pub fn Grid.set_crs(mut g: Grid, c: Crs) -> () {
+    g.viewfinder.crs = c.clone()
+}
+
+pub fn Grid.set_mask(mut g: Grid, m: Vec<u8>) fails { ShedError } {
+    if m.len() != g.viewfinder.rows * g.viewfinder.cols {
+        fail ShedError.BadInput("`mask` must have same dimensions as Grid.")
+    }
+    g.viewfinder.mask = m.clone()
+}
+
+pub fn Grid.set_viewfinder(mut g: Grid, vf: ViewFinder) -> () {
+    g.viewfinder = vf.clone()
+}
+
+pub fn Grid.view(g: Grid, data: Raster, opts: ViewOptions) -> Raster fails { ShedError } {
+    let target = match opts.target_view {
+        .Some(v) => v,
+        .None => g.viewfinder.clone(),
+    }
+    View.view(data, target, opts.data_view, opts)?
+}
+
+pub fn Grid.nearest_cell(g: Grid, x: f64, y: f64, affine: Option<Affine>, snap: str) -> (i64, i64) fails { ShedError } {
+    let a = match affine {
+        .Some(v) => v,
+        .None => g.viewfinder.affine,
+    }
+    View.nearest_cell(x, y, a, snap)?
+}
+
+pub fn Grid.clip_to(mut g: Grid, data: Raster, pad: (u64, u64, u64, u64)) -> () fails { ShedError } {
+    let clipped = View.trim_zeros(data, pad)?
+    g.viewfinder = clipped.vf
+}
+
+pub fn Grid.read_ascii(g: Grid, text: str, opts: ReadAsciiOptions) -> Raster fails { ShedError } {
+    read_ascii_text(text, opts)?
+}
+
+pub fn Grid.from_ascii(text: str, opts: ReadAsciiOptions) -> Grid fails { ShedError } {
+    let r = read_ascii_text(text, opts)?
+    Grid { viewfinder: r.vf }
+}
+
+pub fn Grid.to_ascii(g: Grid, data: Raster, opts: WriteAsciiOptions) -> str fails { ShedError } {
+    let tv: Option<ViewFinder> = match opts.target_view {
+        .Some(v) => Option.Some(v.clone()),
+        .None => Option.Some(g.viewfinder.clone()),
+    }
+    to_ascii_text(data, tv, opts)?
+}
+
+pub fn Grid.from_raster(r: Raster) -> Grid {
+    Grid { viewfinder: r.vf.clone() }
+}
+
+/// Input handler: view `data` onto the grid's current viewfinder.
+pub fn Grid.input_handler(g: Grid, data: Raster, opts: ViewOptions) -> Raster fails { ShedError } {
+    View.view(data, g.viewfinder.clone(), .Some(data.vf.clone()), opts)?
+}

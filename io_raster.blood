@@ -1,0 +1,299 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bloodsheds contributors
+// SPDX-FileCopyrightText: Copyright (c) 2016 Matt Bartos and pysheds contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Raster (GeoTIFF/COG) I/O and view-to-raster/ASCII adapters matching pysheds `io`.
+namespace bloodsheds
+
+pub struct ReadRasterOptions {
+    pub band: u64
+    pub window: Option<(f64, f64, f64, f64)>
+    pub window_crs: Option<Crs>
+    pub mask_geometry: Vec<Geometry>
+    pub nodata: Option<f64>
+    pub metadata: Metadata
+}
+
+pub fn ReadRasterOptions.default() -> ReadRasterOptions {
+    ReadRasterOptions {
+        band: 1u64,
+        window: .None,
+        window_crs: .None,
+        mask_geometry: [],
+        nodata: .None,
+        metadata: Metadata.default(),
+    }
+}
+
+pub struct WriteRasterOptions {
+    pub target_view: Option<ViewFinder>
+    pub blockxsize: u64
+    pub blockysize: u64
+    pub compress: str
+    pub interpolation: Interpolation
+    pub apply_input_mask: bool
+    pub apply_output_mask: bool
+    pub inherit_nodata: bool
+    pub affine: Option<Affine>
+    pub shape: Option<(u64, u64)>
+    pub crs: Option<Crs>
+    pub mask: Option<Vec<u8>>
+    pub nodata: Option<f64>
+    pub dtype: Option<Dtype>
+    pub inherit_metadata: bool
+    pub new_metadata: Option<Metadata>
+}
+
+pub fn WriteRasterOptions.default() -> WriteRasterOptions {
+    WriteRasterOptions {
+        target_view: .None,
+        blockxsize: 256u64,
+        blockysize: 256u64,
+        compress: "",
+        interpolation: .Nearest,
+        apply_input_mask: false,
+        apply_output_mask: true,
+        inherit_nodata: true,
+        affine: .None,
+        shape: .None,
+        crs: .None,
+        mask: .None,
+        nodata: .None,
+        dtype: .None,
+        inherit_metadata: true,
+        new_metadata: .None,
+    }
+}
+
+fn point_on_segment(x: f64, y: f64, a: (f64, f64), b: (f64, f64)) -> bool {
+    let minx = std.f64.min(a.0, b.0) - 1e-12
+    let maxx = std.f64.max(a.0, b.0) + 1e-12
+    let miny = std.f64.min(a.1, b.1) - 1e-12
+    let maxy = std.f64.max(a.1, b.1) + 1e-12
+    if x < minx || x > maxx || y < miny || y > maxy { return false }
+    let cross = (x - a.0) * (b.1 - a.1) - (y - a.1) * (b.0 - a.0)
+    std.f64.abs(cross) <= 1e-9 * (std.f64.abs(b.0 - a.0) + std.f64.abs(b.1 - a.1) + 1.0)
+}
+
+fn point_in_ring(x: f64, y: f64, ring: Vec<(f64, f64)>) -> bool {
+    let n = ring.len()
+    if n < 3u64 { return false }
+    let inside = false
+    let i: u64 = 0u64
+    let j: u64 = n - 1u64
+    while i < n {
+        let pi = ring[i]
+        let pj = ring[j]
+        if point_on_segment(x, y, pj, pi) { return true }
+        let cond = (pi.1 > y) != (pj.1 > y)
+        if cond {
+            let x_int = (pj.0 - pi.0) * (y - pi.1) / (pj.1 - pi.1) + pi.0
+            if x < x_int { inside = !inside }
+        }
+        j = i
+        i += 1u64
+    }
+    inside
+}
+
+fn point_in_poly(x: f64, y: f64, poly: PolygonGeom) -> bool {
+    if !point_in_ring(x, y, poly.exterior.clone()) { return false }
+    for hole in poly.holes {
+        if point_in_ring(x, y, hole) { return false }
+    }
+    true
+}
+
+fn point_in_geometry(x: f64, y: f64, g: Geometry) -> bool {
+    match g {
+        Geometry.Polygon(p) => point_in_poly(x, y, p),
+        Geometry.MultiPolygon(ps) => {
+            for p in ps {
+                if point_in_poly(x, y, p) { return true }
+            }
+            false
+        },
+    }
+}
+
+fn geometry_mask(
+    geometries: Vec<Geometry>, rows: u64, cols: u64, affine: Affine,
+) -> Vec<u8> {
+    let mask: Vec<u8> = Vec.filled(rows * cols, 0u8)
+    let r: u64 = 0u64
+    while r < rows {
+        let c: u64 = 0u64
+        while c < cols {
+            let p = affine.apply(c.to_f64() + 0.5, r.to_f64() + 0.5)
+            let inside = false
+            for g in geometries {
+                if point_in_geometry(p.0, p.1, g.clone()) { inside = true; break }
+            }
+            if inside { mask[r * cols + c] = 1u8 }
+            c += 1u64
+        }
+        r += 1u64
+    }
+    mask
+}
+
+/// Parse GeoTIFF/COG bytes and return a Raster band (pysheds `io.read_raster` semantics).
+pub fn read_raster_bytes(bytes: [u8], opts: ReadRasterOptions) -> Raster fails { ShedError } {
+    let hdr = tiff_parse_header(bytes)?
+    let crs = hdr.crs.clone()
+    let affine = hdr.affine
+    let row_off_f: f64 = 0.0
+    let col_off_f: f64 = 0.0
+    let out_rows: u64 = hdr.height
+    let out_cols: u64 = hdr.width
+    let row_start: i64 = 0i64
+    let col_start: i64 = 0i64
+    if opts.window is .Some(win) {
+        let w = win
+        if opts.window_crs is .Some(wcrs) {
+            if !wcrs.equals(crs) {
+                let xs: Vec<f64> = [w.0, w.2].to_vec()
+                let ys: Vec<f64> = [w.1, w.3].to_vec()
+                let tr = projection.transform(wcrs, crs, xs.view_of(), ys.view_of(), true)?
+                w = (tr.0[0], tr.1[0], tr.0[1], tr.1[1])
+            }
+        }
+        let left = w.0
+        let bottom = w.1
+        let right = w.2
+        let top = w.3
+        if (right - left) / affine.a < 0.0 || (bottom - top) / affine.e < 0.0 {
+            fail ShedError.BadInput("window bounds are inconsistent with the raster transform")
+        }
+        let inv = affine.inverse()?
+        let corners: [(f64, f64); 4] = [(left, top), (right, top), (right, bottom), (left, bottom)]
+        let row_min = 1e300
+        let row_max = -1e300
+        let col_min = 1e300
+        let col_max = -1e300
+        for p in corners {
+            let rc = inv.apply(p.0, p.1)
+            if rc.1 < row_min { row_min = rc.1 }
+            if rc.1 > row_max { row_max = rc.1 }
+            if rc.0 < col_min { col_min = rc.0 }
+            if rc.0 > col_max { col_max = rc.0 }
+        }
+        col_off_f = col_min
+        row_off_f = row_min
+        let width_f = std.f64.max(col_max - col_min, 0.0)
+        let height_f = std.f64.max(row_max - row_min, 0.0)
+        // rasterio read rounds offsets down (+0.1 tolerance) and lengths to nearest.
+        col_start = std.f64.floor(col_off_f + 0.1).to_i64()
+        row_start = std.f64.floor(row_off_f + 0.1).to_i64()
+        out_cols = std.f64.floor(width_f + 0.5).to_u64()
+        out_rows = std.f64.floor(height_f + 0.5).to_u64()
+        if out_cols == 0u64 || out_rows == 0u64 { fail ShedError.BadInput("window has zero size") }
+        // window_transform uses the raw float offsets.
+        affine = Affine {
+            a: affine.a,
+            b: affine.b,
+            c: affine.c + affine.a * col_off_f + affine.b * row_off_f,
+            d: affine.d,
+            e: affine.e,
+            f: affine.f + affine.d * col_off_f + affine.e * row_off_f,
+        }
+    }
+    let full = tiff_decode_band(bytes, hdr, opts.band)?
+    let nodata = match opts.nodata {
+        .Some(v) => v,
+        .None => match hdr.nodata {
+            .Some(v) => v,
+            .None => 0.0,
+        },
+    }
+    let out_vals: Vec<f64> = Vec.with_capacity<f64>(out_rows * out_cols)
+    if opts.window is .None {
+        out_vals = full
+    } else {
+        let r: u64 = 0u64
+        while r < out_rows {
+            let src_r = row_start + r.to_i64()
+            let c: u64 = 0u64
+            while c < out_cols {
+                let src_c = col_start + c.to_i64()
+                if src_r >= 0i64 && src_r < hdr.height.to_i64() && src_c >= 0i64 && src_c < hdr.width.to_i64() {
+                    out_vals.push(full[src_r.to_u64() * hdr.width + src_c.to_u64()])
+                } else {
+                    out_vals.push(nodata)
+                }
+                c += 1u64
+            }
+            r += 1u64
+        }
+    }
+    let mask: Option<Vec<u8>> = .None
+    if opts.mask_geometry.len() > 0u64 {
+        let m = geometry_mask(opts.mask_geometry, out_rows, out_cols, affine)
+        let any = false
+        for v in m { if v != 0u8 { any = true; break } }
+        if !any {
+            // pysheds warns and returns all True when mask_geometry is out of bounds.
+            let all: Vec<u8> = Vec.filled(out_rows * out_cols, 1u8)
+            mask = .Some(all)
+        } else {
+            mask = .Some(m)
+        }
+    }
+    let vf = ViewFinder.new(affine, out_rows, out_cols, mask, nodata, crs)?
+    Raster.new(out_vals, 1u64, vf, hdr.dtype, opts.metadata)?
+}
+
+fn view_opts_from_write_raster(opts: WriteRasterOptions) -> ViewOptions {
+    let crs_opt: Option<Crs> = match opts.crs {
+        .Some(c) => Option.Some(c.clone()),
+        .None => Option.None,
+    }
+    let mask_opt: Option<Vec<u8>> = match opts.mask {
+        .Some(m) => Option.Some(m.clone()),
+        .None => Option.None,
+    }
+    ViewOptions {
+        target_view: .None,
+        data_view: .None,
+        interpolation: opts.interpolation,
+        apply_input_mask: opts.apply_input_mask,
+        apply_output_mask: opts.apply_output_mask,
+        inherit_nodata: opts.inherit_nodata,
+        affine: opts.affine,
+        shape: opts.shape,
+        crs: crs_opt,
+        mask: mask_opt,
+        nodata: opts.nodata,
+        dtype: opts.dtype,
+        inherit_metadata: opts.inherit_metadata,
+        new_metadata: opts.new_metadata,
+    }
+}
+
+/// Serialize a Raster to a tiled classic GeoTIFF (pysheds `io.to_raster` semantics).
+pub fn to_raster_bytes(
+    data: Raster, target_view: Option<ViewFinder>, opts: WriteRasterOptions,
+) -> Vec<u8> fails { ShedError } {
+    let tv = match target_view {
+        .Some(v) => v,
+        .None => data.vf.clone(),
+    }
+    let viewed = View.view(data, tv, .Some(data.vf.clone()), view_opts_from_write_raster(opts))?
+    write_geotiff_bytes(viewed, opts.blockxsize, opts.blockysize, opts.compress, .None)?
+}
+
+pub fn Grid.read_raster(g: Grid, bytes: [u8], opts: ReadRasterOptions) -> Raster fails { ShedError } {
+    read_raster_bytes(bytes, opts)?
+}
+
+pub fn Grid.from_raster_bytes(bytes: [u8], opts: ReadRasterOptions) -> Grid fails { ShedError } {
+    let r = read_raster_bytes(bytes, opts)?
+    Grid { viewfinder: r.vf }
+}
+
+pub fn Grid.to_raster(g: Grid, data: Raster, opts: WriteRasterOptions) -> Vec<u8> fails { ShedError } {
+    let tv: Option<ViewFinder> = match opts.target_view {
+        .Some(v) => Option.Some(v.clone()),
+        .None => Option.Some(g.viewfinder.clone()),
+    }
+    to_raster_bytes(data, tv, opts)?
+}

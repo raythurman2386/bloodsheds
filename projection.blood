@@ -1,0 +1,37 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bloodsheds contributors
+// SPDX-FileCopyrightText: Copyright (c) 2016 Matt Bartos and pysheds contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// `bloodsheds.projection`: mirrors the `pysheds.projection` module surface.
+namespace bloodsheds.projection
+
+pub fn init() -> bloodsheds.Crs {
+    bloodsheds.init()
+}
+
+pub fn to_proj(source: bloodsheds.Crs) -> bloodsheds.Crs fails { bloodsheds.ShedError } {
+    bloodsheds.to_proj(source)?
+}
+
+pub fn is_geographic(crs: bloodsheds.Crs) -> bool {
+    bloodsheds.is_geographic(crs)
+}
+
+pub fn transform(
+    p1: bloodsheds.Crs, p2: bloodsheds.Crs, x: [f64], y: [f64], always_xy: bool,
+) -> (Vec<f64>, Vec<f64>) fails { bloodsheds.ShedError } {
+    bloodsheds.transform(p1, p2, x, y, always_xy)?
+}
+
+pub fn transform_point(
+    p1: bloodsheds.Crs, p2: bloodsheds.Crs, x: f64, y: f64, always_xy: bool,
+) -> (f64, f64) fails { bloodsheds.ShedError } {
+    bloodsheds.transform_point(p1, p2, x, y, always_xy)?
+}
+
+pub fn cache_clear() -> () {
+    bloodsheds.cache_clear()
+}
+
+pub fn cache_size() -> u64 {
+    bloodsheds.cache_size()
+}

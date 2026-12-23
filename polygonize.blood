@@ -1,0 +1,545 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bloodsheds contributors
+// SPDX-FileCopyrightText: Copyright (c) 2016 Matt Bartos and pysheds contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Polygonize / rasterize / snap-to-mask and rim helpers compatible with
+/// `rasterio.features.shapes`/`rasterize` behavior used by pysheds.
+namespace bloodsheds
+
+pub struct PolygonizeOptions {
+    pub mask: Option<Vec<u8>>
+    pub connectivity: u64
+    pub transform: Option<Affine>
+    pub view: ViewOptions
+}
+
+pub fn PolygonizeOptions.default() -> PolygonizeOptions {
+    PolygonizeOptions { mask: .None, connectivity: 4u64, transform: .None, view: ViewOptions.default() }
+}
+
+pub struct RasterizeOptions {
+    pub out_shape: Option<(u64, u64)>
+    pub fill: f64
+    pub transform: Option<Affine>
+    pub all_touched: bool
+    pub default_value: f64
+    pub dtype: Option<Dtype>
+    pub mask: Option<Vec<u8>>
+    pub crs: Option<Crs>
+}
+
+pub fn RasterizeOptions.default() -> RasterizeOptions {
+    RasterizeOptions {
+        out_shape: .None,
+        fill: 0.0,
+        transform: .None,
+        all_touched: false,
+        default_value: 1.0,
+        dtype: .None,
+        mask: .None,
+        crs: .None,
+    }
+}
+
+@derive(Copy)
+struct TraceEdge {
+    x1: i64
+    y1: i64
+    x2: i64
+    y2: i64
+    used: bool
+}
+
+fn comp_neighbor_offsets(connectivity: u64) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    if connectivity == 4u64 {
+        out.push((0i64, 1i64)); out.push((1i64, 0i64)); out.push((0i64, -1i64)); out.push((-1i64, 0i64))
+    } else {
+        let dr: [i64; 8] = [-1i64, -1i64, 0i64, 1i64, 1i64, 1i64, 0i64, -1i64]
+        let dc: [i64; 8] = [0i64, 1i64, 1i64, 1i64, 0i64, -1i64, -1i64, -1i64]
+        let i: u64 = 0u64
+        while i < 8u64 { out.push((dr[i], dc[i])); i += 1u64 }
+    }
+    out
+}
+
+
+fn simplify_ring(ring: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    let n0 = ring.len()
+    if n0 < 4u64 { return ring.clone() }
+    // Drop closing duplicate for cyclic simplification.
+    let pts: Vec<(i64, i64)> = []
+    let i: u64 = 0u64
+    while i + 1u64 < n0 {
+        pts.push(ring[i])
+        i += 1u64
+    }
+    let changed = true
+    while changed && pts.len() > 3u64 {
+        changed = false
+        let n = pts.len()
+        let keep: Vec<(i64, i64)> = []
+        let k: u64 = 0u64
+        while k < n {
+            let p = pts[(k + n - 1u64) % n]
+            let c = pts[k]
+            let q = pts[(k + 1u64) % n]
+            let dx1 = c.0 - p.0
+            let dy1 = c.1 - p.1
+            let dx2 = q.0 - c.0
+            let dy2 = q.1 - c.1
+            let cross = dx1 * dy2 - dy1 * dx2
+            let dot = dx1 * dx2 + dy1 * dy2
+            let same_pt = (c.0 == p.0 && c.1 == p.1) || (c.0 == q.0 && c.1 == q.1)
+            if cross == 0i64 && dot >= 0i64 && !same_pt {
+                changed = true
+            } else {
+                keep.push(c)
+            }
+            k += 1u64
+        }
+        if keep.len() >= 3u64 {
+            pts.clear()
+            for p in keep { pts.push(p) }
+        } else {
+            changed = false
+        }
+    }
+    let out: Vec<(i64, i64)> = []
+    for p in pts { out.push(p) }
+    out.push(out[0])
+    out
+}
+
+fn trace_component_rings(
+    cells: Vec<u64>, labels: [i64], comp_id: i64, rows: u64, cols: u64,
+) -> Vec<Vec<(i64, i64)>> {
+    let edges: Vec<TraceEdge> = []
+    let ci: u64 = 0u64
+    while ci < cells.len() {
+        let idx = cells[ci]
+        let r = idx / cols
+        let c = idx % cols
+        let ri = r.to_i64()
+        let ci64 = c.to_i64()
+        let same_left = c > 0u64 && labels[r * cols + c - 1u64] == comp_id;
+        if !same_left { edges.push(TraceEdge { x1: ci64, y1: ri, x2: ci64, y2: ri + 1i64, used: false }) }
+        let same_bottom = r + 1u64 < rows && labels[(r + 1u64) * cols + c] == comp_id;
+        if !same_bottom { edges.push(TraceEdge { x1: ci64, y1: ri + 1i64, x2: ci64 + 1i64, y2: ri + 1i64, used: false }) }
+        let same_right = c + 1u64 < cols && labels[r * cols + c + 1u64] == comp_id;
+        if !same_right { edges.push(TraceEdge { x1: ci64 + 1i64, y1: ri + 1i64, x2: ci64 + 1i64, y2: ri, used: false }) }
+        let same_top = r > 0u64 && labels[(r - 1u64) * cols + c] == comp_id;
+        if !same_top { edges.push(TraceEdge { x1: ci64 + 1i64, y1: ri, x2: ci64, y2: ri, used: false }) }
+        ci += 1u64
+    }
+    let rings: Vec<Vec<(i64, i64)>> = []
+    // Start with the exterior ring at the top-left corner of the first cell.
+    let first = cells[0]
+    let sr = (first / cols).to_i64()
+    let sc = (first % cols).to_i64()
+    let start_edge: i64 = -1i64
+    let ei: u64 = 0u64
+    while ei < edges.len() {
+        if edges[ei].x1 == sc && edges[ei].y1 == sr && edges[ei].x2 == sc && edges[ei].y2 == sr + 1i64 {
+            start_edge = ei.to_i64()
+            ei = edges.len()
+        } else { ei += 1u64 }
+    }
+    if start_edge >= 0i64 {
+        let ring = trace_ring(mut edges, start_edge.to_u64(), sc, sr)
+        rings.push(ring)
+    }
+    // Remaining unused edges form hole rings.
+    let e2: u64 = 0u64
+    while e2 < edges.len() {
+        if !edges[e2].used {
+            let sx = edges[e2].x1
+            let sy = edges[e2].y1
+            let ring = trace_ring(mut edges, e2, sx, sy)
+            rings.push(ring)
+        }
+        e2 += 1u64
+    }
+    rings
+}
+
+fn trace_ring(mut edges: Vec<TraceEdge>, start_idx: u64, sx: i64, sy: i64) -> Vec<(i64, i64)> {
+    let ring: Vec<(i64, i64)> = []
+    let cur = start_idx
+    let prev_x = edges[cur].x1
+    let prev_y = edges[cur].y1
+    ring.push((prev_x, prev_y))
+    loop {
+        if edges[cur].used { break }
+        edges[cur].used = true
+        let nx = edges[cur].x2
+        let ny = edges[cur].y2
+        ring.push((nx, ny))
+        if nx == sx && ny == sy { break }
+        let dx = nx - prev_x
+        let dy = ny - prev_y
+        // Right-turn preference in pixel coordinates (y down).
+        let cand: [(i64, i64); 4] = [(-dy, dx), (dx, dy), (dy, -dx), (-dx, -dy)]
+        let found: i64 = -1i64
+        let ck: u64 = 0u64
+        while ck < 4u64 && found < 0i64 {
+            let tx = nx + cand[ck].0
+            let ty = ny + cand[ck].1
+            let e: u64 = 0u64
+            while e < edges.len() {
+                if !edges[e].used && edges[e].x1 == nx && edges[e].y1 == ny && edges[e].x2 == tx && edges[e].y2 == ty {
+                    found = e.to_i64()
+                    e = edges.len()
+                } else { e += 1u64 }
+            }
+            ck += 1u64
+        }
+        if found < 0i64 { break }
+        prev_x = nx
+        prev_y = ny
+        cur = found.to_u64()
+    }
+    ring
+}
+
+fn ring_signed_area_pixel(ring: Vec<(i64, i64)>) -> f64 {
+    let n = ring.len()
+    if n < 3u64 { return 0.0 }
+    let sum: f64 = 0.0
+    let i: u64 = 0u64
+    while i < n {
+        let p = ring[i]
+        let q = ring[(i + 1u64) % n]
+        sum = sum + p.0.to_f64() * q.1.to_f64() - q.0.to_f64() * p.1.to_f64()
+        i += 1u64
+    }
+    sum
+}
+
+fn ring_to_world(ring: Vec<(i64, i64)>, affine: Affine) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = Vec.with_capacity<(f64, f64)>(ring.len())
+    let i: u64 = 0u64
+    while i < ring.len() {
+        let p = ring[i]
+        out.push(affine.apply(p.0.to_f64(), p.1.to_f64()))
+        i += 1u64
+    }
+    out
+}
+
+pub fn Grid.polygonize(
+    g: Grid, data: Option<Raster>, opts: PolygonizeOptions,
+) -> Vec<ShapeFeature> fails { ShedError } {
+    if opts.connectivity != 4u64 && opts.connectivity != 8u64 {
+        fail ShedError.BadInput("connectivity must be 4 or 8")
+    }
+    let input = match data {
+        .Some(d) => d,
+        .None => {
+            let vals: Vec<f64> = Vec.with_capacity<f64>(g.viewfinder.mask.len())
+            for m in g.viewfinder.mask { vals.push(if m != 0u8 { 1.0 } else { 0.0 }) }
+            let mvf = ViewFinder {
+                affine: g.viewfinder.affine,
+                rows: g.viewfinder.rows,
+                cols: g.viewfinder.cols,
+                mask: g.viewfinder.mask.clone(),
+                nodata: 0.0,
+                crs: g.viewfinder.crs.clone(),
+            }
+            Raster.new(vals, 1u64, mvf, Dtype.U8, Metadata.default())?
+        },
+    }
+    let vo = opts.view.clone()
+    if opts.transform is .Some(t) { vo.affine = .Some(t) }
+    if opts.mask is .Some(m) { vo.mask = .Some(m.clone()) }
+    let viewed = Grid.view(g, input, vo)?
+    if viewed.bands != 1u64 { fail ShedError.BadInput("polygonize requires a 2-D raster") }
+    let rows = viewed.vf.rows
+    let cols = viewed.vf.cols
+    let n = rows * cols
+    let mask = viewed.vf.mask.clone()
+    let values = viewed.data.clone()
+    let affine = viewed.vf.affine
+    let offs = comp_neighbor_offsets(opts.connectivity)
+    let labels: Vec<i64> = Vec.filled(n, 0i64)
+    let comps: Vec<Vec<u64>> = []
+    let label_num: i64 = 0i64
+    let r: u64 = 0u64
+    while r < rows {
+        let c: u64 = 0u64
+        while c < cols {
+            let idx = r * cols + c
+            if mask[idx] != 0u8 && labels[idx] == 0i64 {
+                label_num += 1i64
+                let cells: Vec<u64> = []
+                let stack: Vec<u64> = []
+                labels[idx] = label_num
+                stack.push(idx)
+                while stack.len() > 0u64 {
+                    let k = stack[stack.len() - 1u64]
+                    stack.truncate(stack.len() - 1u64)
+                    cells.push(k)
+                    let kr = k / cols
+                    let kc = k % cols
+                    let oi: u64 = 0u64
+                    while oi < offs.len() {
+                        let nr = kr.to_i64() + offs[oi].0
+                        let nc = kc.to_i64() + offs[oi].1
+                        if nr >= 0i64 && nr < rows.to_i64() && nc >= 0i64 && nc < cols.to_i64() {
+                            let nb = nr.to_u64() * cols + nc.to_u64()
+                            if mask[nb] != 0u8 && labels[nb] == 0i64 && values[nb] == values[idx] {
+                                labels[nb] = label_num
+                                stack.push(nb)
+                            }
+                        }
+                        oi += 1u64
+                    }
+                }
+                comps.push(cells)
+            }
+            c += 1u64
+        }
+        r += 1u64
+    }
+    let features: Vec<ShapeFeature> = []
+    let ci: u64 = 0u64
+    while ci < comps.len() {
+        let cells = comps[ci].clone()
+        let comp_id = (ci + 1u64).to_i64()
+        let rings = trace_component_rings(cells.clone(), labels.view_of(), comp_id, rows, cols)
+        let exterior: Vec<(f64, f64)> = []
+        let holes: Vec<Vec<(f64, f64)>> = []
+        let have_ext = false
+        let ri: u64 = 0u64
+        while ri < rings.len() {
+            let ring = simplify_ring(rings[ri].clone())
+            let area = ring_signed_area_pixel(ring.clone())
+            let world = ring_to_world(ring, affine)
+            if area < 0.0 && !have_ext {
+                exterior = world
+                have_ext = true
+            } else if area < 0.0 && have_ext {
+                // Another negative loop: keep as hole if exterior already set.
+                holes.push(world)
+            } else {
+                holes.push(world)
+            }
+            ri += 1u64
+        }
+        if !have_ext {
+            if holes.len() > 0u64 {
+                exterior = holes[0].clone()
+                let new_holes: Vec<Vec<(f64, f64)>> = []
+                let hi: u64 = 1u64
+                while hi < holes.len() { new_holes.push(holes[hi].clone()); hi += 1u64 }
+                features.push(ShapeFeature { geometry: Geometry.Polygon(PolygonGeom { exterior, holes: new_holes }), value: values[cells[0]] })
+            }
+        } else {
+            features.push(ShapeFeature { geometry: Geometry.Polygon(PolygonGeom { exterior, holes }), value: values[cells[0]] })
+        }
+        ci += 1u64
+    }
+    features
+}
+
+fn bbox_poly(poly: PolygonGeom, mut bb: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+    let pts: Vec<(f64, f64)> = poly.exterior.clone()
+    for h in poly.holes { for p in h { pts.push(p) } }
+    let i: u64 = 0u64
+    while i < pts.len() {
+        let p = pts[i]
+        if p.0 < bb.0 { bb.0 = p.0 }
+        if p.1 < bb.1 { bb.1 = p.1 }
+        if p.0 > bb.2 { bb.2 = p.0 }
+        if p.1 > bb.3 { bb.3 = p.1 }
+        i += 1u64
+    }
+    bb
+}
+
+fn geom_bbox(g: Geometry) -> (f64, f64, f64, f64) {
+    let bb: (f64, f64, f64, f64) = (1e300, 1e300, -1e300, -1e300)
+    match g {
+        Geometry.Polygon(p) => bbox_poly(p, mut bb),
+        Geometry.MultiPolygon(ps) => {
+            let b2 = bb
+            for p in ps { b2 = bbox_poly(p, mut b2) }
+            b2
+        },
+    }
+}
+
+pub fn Grid.rasterize(
+    g: Grid, shapes: Vec<ShapeFeature>, opts: RasterizeOptions,
+) -> Raster fails { ShedError } {
+    let (rows, cols) = match opts.out_shape {
+        .Some(sh) => sh,
+        .None => (g.viewfinder.rows, g.viewfinder.cols),
+    }
+    let n = rows * cols
+    let transform = match opts.transform {
+        .Some(t) => t,
+        .None => g.viewfinder.affine,
+    }
+    let mask: Vec<u8> = match opts.mask {
+        .Some(m) => {
+            if m.len() != n { fail ShedError.BadInput("rasterize mask shape mismatch") }
+            m.clone()
+        },
+        .None => {
+            if g.viewfinder.mask.len() == n { g.viewfinder.mask.clone() }
+            else { Vec.filled(n, 1u8) }
+        },
+    }
+    let crs = match opts.crs {
+        .Some(c) => c.clone(),
+        .None => g.viewfinder.crs.clone(),
+    }
+    let dtype = match opts.dtype { .Some(d) => d, .None => Dtype.F64 }
+    let fill_v = cast_value(opts.fill, dtype)
+    let data: Vec<f64> = Vec.filled(n, fill_v)
+    // Bounding boxes for all shapes for quick rejection.
+    let bboxes: Vec<(f64, f64, f64, f64)> = Vec.with_capacity<(f64, f64, f64, f64)>(shapes.len())
+    let si: u64 = 0u64
+    while si < shapes.len() {
+        bboxes.push(geom_bbox(shapes[si].geometry.clone()))
+        si += 1u64
+    }
+    let r: u64 = 0u64
+    while r < rows {
+        let c: u64 = 0u64
+        while c < cols {
+            let idx = r * cols + c
+            let pc = transform.apply(c.to_f64() + 0.5, r.to_f64() + 0.5)
+            let val = fill_v
+            let hit = false
+            let shi: u64 = 0u64
+            while shi < shapes.len() {
+                let bb = bboxes[shi]
+                let inside = false
+                if opts.all_touched {
+                    // Sample center, corners, and polygon vertices within pixel bbox.
+                    let p00 = transform.apply(c.to_f64(), r.to_f64())
+                    let p10 = transform.apply(c.to_f64() + 1.0, r.to_f64())
+                    let p11 = transform.apply(c.to_f64() + 1.0, r.to_f64() + 1.0)
+                    let p01 = transform.apply(c.to_f64(), r.to_f64() + 1.0)
+                    let minx = std.f64.min(std.f64.min(p00.0, p10.0), std.f64.min(p11.0, p01.0))
+                    let maxx = std.f64.max(std.f64.max(p00.0, p10.0), std.f64.max(p11.0, p01.0))
+                    let miny = std.f64.min(std.f64.min(p00.1, p10.1), std.f64.min(p11.1, p01.1))
+                    let maxy = std.f64.max(std.f64.max(p00.1, p10.1), std.f64.max(p11.1, p01.1))
+                    if !(bb.2 < minx || bb.0 > maxx || bb.3 < miny || bb.1 > maxy) {
+                        if point_in_geometry(pc.0, pc.1, shapes[shi].geometry.clone()) { inside = true }
+                        if !inside && point_in_geometry(p00.0, p00.1, shapes[shi].geometry.clone()) { inside = true }
+                        if !inside && point_in_geometry(p10.0, p10.1, shapes[shi].geometry.clone()) { inside = true }
+                        if !inside && point_in_geometry(p11.0, p11.1, shapes[shi].geometry.clone()) { inside = true }
+                        if !inside && point_in_geometry(p01.0, p01.1, shapes[shi].geometry.clone()) { inside = true }
+                    }
+                } else {
+                    if pc.0 >= bb.0 && pc.0 <= bb.2 && pc.1 >= bb.1 && pc.1 <= bb.3 {
+                        inside = point_in_geometry(pc.0, pc.1, shapes[shi].geometry.clone())
+                    }
+                }
+                if inside {
+                    val = cast_value(shapes[shi].value, dtype)
+                    hit = true
+                }
+                shi += 1u64
+            }
+            if hit { data[idx] = val } else { data[idx] = fill_v }
+            c += 1u64
+        }
+        r += 1u64
+    }
+    let vf = ViewFinder.new(transform, rows, cols, .Some(mask.clone()), opts.fill, crs)?
+    Raster.new(data, 1u64, vf, dtype, Metadata.default())?
+}
+
+pub fn Grid.snap_to_mask(
+    g: Grid, mask: Raster, xy: Vec<(f64, f64)>, return_dist: bool, opts: ViewOptions,
+) -> SnapResult fails { ShedError } {
+    let mask_v = grid_input_typed(g, mask, opts, Dtype.Bool, 0.0)?
+    View.snap_to_mask(mask_v, xy, mask_v.vf.affine, return_dist)?
+}
+
+// ---- Rim helpers (pysheds _pop_rim / _replace_rim) ----
+
+pub struct Rim {
+    pub bands: u64
+    pub rows: u64
+    pub cols: u64
+    pub left: Vec<f64>
+    pub right: Vec<f64>
+    pub top: Vec<f64>
+    pub bottom: Vec<f64>
+}
+
+pub fn pop_rim_raster(mut data: Raster, nodata: f64) -> Rim {
+    let bands = data.bands
+    let rows = data.vf.rows
+    let cols = data.vf.cols
+    let mn = rows * cols
+    let left: Vec<f64> = Vec.with_capacity<f64>(bands * rows)
+    let right: Vec<f64> = Vec.with_capacity<f64>(bands * rows)
+    let top: Vec<f64> = Vec.with_capacity<f64>(bands * cols)
+    let bottom: Vec<f64> = Vec.with_capacity<f64>(bands * cols)
+    let b: u64 = 0u64
+    while b < bands {
+        let base = b * mn
+        let r: u64 = 0u64
+        while r < rows {
+            left.push(data.data[base + r * cols])
+            right.push(data.data[base + r * cols + cols - 1u64])
+            r += 1u64
+        }
+        let c: u64 = 0u64
+        while c < cols {
+            top.push(data.data[base + c])
+            bottom.push(data.data[base + (rows - 1u64) * cols + c])
+            c += 1u64
+        }
+        r = 0u64
+        while r < rows {
+            data.data[base + r * cols] = nodata
+            data.data[base + r * cols + cols - 1u64] = nodata
+            r += 1u64
+        }
+        c = 0u64
+        while c < cols {
+            data.data[base + c] = nodata
+            data.data[base + (rows - 1u64) * cols + c] = nodata
+            c += 1u64
+        }
+        b += 1u64
+    }
+    Rim { bands, rows, cols, left, right, top, bottom }
+}
+
+pub fn replace_rim_raster(mut data: Raster, rim: Rim) -> () {
+    let mn = rim.rows * rim.cols
+    let b: u64 = 0u64
+    while b < rim.bands {
+        let base = b * mn
+        let r: u64 = 0u64
+        while r < rim.rows {
+            data.data[base + r * rim.cols] = rim.left[b * rim.rows + r]
+            data.data[base + r * rim.cols + rim.cols - 1u64] = rim.right[b * rim.rows + r]
+            r += 1u64
+        }
+        let c: u64 = 0u64
+        while c < rim.cols {
+            data.data[base + c] = rim.top[b * rim.cols + c]
+            data.data[base + (rim.rows - 1u64) * rim.cols + c] = rim.bottom[b * rim.cols + c]
+            c += 1u64
+        }
+        b += 1u64
+    }
+}
+
+pub fn Grid.pop_rim(g: Grid, mut data: Raster, nodata: f64) -> Rim {
+    let _ = g;
+    pop_rim_raster(mut data, nodata)
+}
+
+pub fn Grid.replace_rim(g: Grid, mut data: Raster, rim: Rim) -> () {
+    let _ = g;
+    replace_rim_raster(mut data, rim)
+}

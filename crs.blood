@@ -1,0 +1,551 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bloodsheds contributors
+// SPDX-FileCopyrightText: Copyright (c) 2016 Matt Bartos and pysheds contributors
+// SPDX-FileCopyrightText: PROJ contributors; Karney (2011) Transverse Mercator series
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Pure-Blood projection module mirroring `pysheds.projection`.
+///
+/// Supports WGS 84 / NAD83 geographic coordinates (EPSG:4326, EPSG:4269), Web Mercator
+/// (EPSG:3857), all WGS 84 UTM zones (EPSG:32601-32660 north, EPSG:32701-32760 south),
+/// NAD83 Albers Equal Area (EPSG:3083, EPSG:5070) and NAD83 Lambert Conformal Conic
+/// (EPSG:3089). Unsupported CRSs fail with `ShedError.Unsupported`; no PROJ or GDAL is
+/// linked. UTM uses the Karney n^6 Krueger series (same constants as PROJ's tmerc).
+namespace bloodsheds
+
+pub const PI: f64 = 3.141_592_653_589_793
+pub const DEG_TO_RAD: f64 = PI / 180.0
+pub const RAD_TO_DEG: f64 = 180.0 / PI
+
+// WGS 84 ellipsoid
+const WGS84_A: f64 = 6_378_137.0
+const WGS84_F: f64 = 1.0 / 298.257_223_563
+const WGS84_E2: f64 = WGS84_F * (2.0 - WGS84_F)
+const WGS84_E2M: f64 = 1.0 - WGS84_E2
+const WGS84_N3: f64 = WGS84_F / (2.0 - WGS84_F)
+const WGS84_N3_2: f64 = WGS84_N3 * WGS84_N3
+const WGS84_N3_3: f64 = WGS84_N3_2 * WGS84_N3
+const WGS84_N3_4: f64 = WGS84_N3_2 * WGS84_N3_2
+const WGS84_N3_5: f64 = WGS84_N3_4 * WGS84_N3
+const WGS84_N3_6: f64 = WGS84_N3_4 * WGS84_N3_2
+const WGS84_A1: f64 = WGS84_A / (1.0 + WGS84_N3)
+    * (1.0 + WGS84_N3_2 / 4.0 + WGS84_N3_4 / 64.0 + WGS84_N3_6 / 256.0)
+const UTM_K0: f64 = 0.9996
+const UTM_FE: f64 = 500_000.0
+const UTM_FN: f64 = 10_000_000.0
+
+const UTM_ALPHA: [f64; 6] = [
+    WGS84_N3 / 2.0 - 2.0 / 3.0 * WGS84_N3_2 + 5.0 / 16.0 * WGS84_N3_3
+        + 41.0 / 180.0 * WGS84_N3_4 - 127.0 / 288.0 * WGS84_N3_5
+        + 7891.0 / 37800.0 * WGS84_N3_6,
+    13.0 / 48.0 * WGS84_N3_2 - 3.0 / 5.0 * WGS84_N3_3 + 557.0 / 1440.0 * WGS84_N3_4
+        + 281.0 / 630.0 * WGS84_N3_5 - 1_983_433.0 / 1_935_360.0 * WGS84_N3_6,
+    61.0 / 240.0 * WGS84_N3_3 - 103.0 / 140.0 * WGS84_N3_4 + 15061.0 / 26880.0 * WGS84_N3_5
+        + 167_603.0 / 181_440.0 * WGS84_N3_6,
+    49561.0 / 161_280.0 * WGS84_N3_4 - 179.0 / 168.0 * WGS84_N3_5
+        + 6_601_661.0 / 7_257_600.0 * WGS84_N3_6,
+    34729.0 / 80640.0 * WGS84_N3_5 - 3_418_889.0 / 1_995_840.0 * WGS84_N3_6,
+    212_378_941.0 / 319_334_400.0 * WGS84_N3_6,
+]
+
+const UTM_BETA: [f64; 6] = [
+    WGS84_N3 / 2.0 - 2.0 / 3.0 * WGS84_N3_2 + 37.0 / 96.0 * WGS84_N3_3
+        - 1.0 / 360.0 * WGS84_N3_4 - 81.0 / 512.0 * WGS84_N3_5
+        + 96199.0 / 604_800.0 * WGS84_N3_6,
+    WGS84_N3_2 / 48.0 + WGS84_N3_3 / 15.0 - 437.0 / 1440.0 * WGS84_N3_4
+        + 46.0 / 105.0 * WGS84_N3_5 - 1_118_711.0 / 3_870_720.0 * WGS84_N3_6,
+    17.0 / 480.0 * WGS84_N3_3 - 37.0 / 840.0 * WGS84_N3_4 - 209.0 / 4480.0 * WGS84_N3_5
+        + 5569.0 / 90720.0 * WGS84_N3_6,
+    4397.0 / 161_280.0 * WGS84_N3_4 - 11.0 / 504.0 * WGS84_N3_5
+        - 830_251.0 / 7_257_600.0 * WGS84_N3_6,
+    4583.0 / 161_280.0 * WGS84_N3_5 - 108_847.0 / 3_991_680.0 * WGS84_N3_6,
+    20_648_693.0 / 638_668_800.0 * WGS84_N3_6,
+]
+
+// GRS 1980 ellipsoid (NAD83)
+const GRS80_A: f64 = 6_378_137.0
+const GRS80_F: f64 = 1.0 / 298.257_222_101
+const GRS80_E2: f64 = GRS80_F * (2.0 - GRS80_F)
+
+priv fn sinh_f64(x: f64) -> f64 {
+    let e = std.f64.exp(x)
+    (e - 1.0 / e) / 2.0
+}
+
+priv fn asinh_f64(x: f64) -> f64 {
+    let s = std.f64.sqrt(x * x + 1.0)
+    if x < 0.0 {
+        std.f64.ln(s - x)
+    } else {
+        std.f64.ln(s + x)
+    }
+}
+
+priv fn atanh_f64(x: f64) -> f64 {
+    0.5 * std.f64.ln((1.0 + x) / (1.0 - x))
+}
+
+/// `pysheds.projection.init()` default CRS (EPSG:4326).
+pub fn init() -> Crs {
+    Crs.epsg_code(4326u32)
+}
+
+/// Normalize a CRS-like input (already parsed in Blood) and validate it is known enough to
+/// carry. Unknown user-defined WKT CRSs are preserved; transforms fail with `Unsupported`.
+pub fn to_proj(source: Crs) -> Crs fails { ShedError } {
+    if source.epsg < 0i64 && source.wkt.len() == 0 {
+        fail ShedError.BadInput("CRS has neither EPSG code nor WKT")
+    }
+    (source.clone())
+}
+
+pub fn is_geographic(crs: Crs) -> bool {
+    crs.geographic
+}
+
+pub fn crs_supported(crs: Crs) -> bool {
+    let e = crs.epsg
+    if e == 4326i64 || e == 4269i64 || e == 3857i64 || e == 3083i64 || e == 5070i64 || e == 3089i64 {
+        return true
+    }
+    (e >= 32601i64 && e <= 32660i64) || (e >= 32701i64 && e <= 32760i64)
+}
+
+fn unsupported_crs(crs: Crs) -> ShedError {
+    let label = if crs.epsg >= 0i64 { crs.srs() } else { "user-defined WKT CRS" }
+    ShedError.Unsupported("unsupported CRS: ${label}")
+}
+
+// ---- Transverse Mercator (Karney series, WGS 84) ----
+
+priv fn taupf(tau: f64) -> f64 {
+    let tau1 = std.f64.sqrt(1.0 + tau * tau)
+    let es = std.f64.sqrt(WGS84_E2)
+    let sig = sinh_f64(es * atanh_f64(es * tau / tau1))
+    std.f64.sqrt(1.0 + sig * sig) * tau - sig * tau1
+}
+
+priv fn tauf(taup: f64) -> f64 {
+    let tau = taup / WGS84_E2M
+    let stol = 0.1 * std.f64.sqrt(std.f64.EPSILON) * std.f64.max(std.f64.abs(taup), 1.0)
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let taupa = taupf(tau)
+        let dtau = (taup - taupa) * (1.0 + WGS84_E2M * tau * tau)
+            / (WGS84_E2M * std.f64.sqrt(1.0 + tau * tau) * std.f64.sqrt(1.0 + taupa * taupa))
+        tau = tau + dtau
+        if std.f64.abs(dtau) < stol { i = 5u64 } else { i += 1u64 }
+    }
+    tau
+}
+
+priv fn clenshaw(c: [f64; 6], xi: f64, eta: f64) -> (f64, f64) {
+    let sc = std.f64.sin_cos(2.0 * xi)
+    let s2x = sc.0
+    let c2x = sc.1
+    let ch2e = std.f64.cosh(2.0 * eta)
+    let sh2e = std.f64.sinh(2.0 * eta)
+    let xr = 2.0 * c2x * ch2e
+    let xi_im = -2.0 * s2x * sh2e
+    let b1r = 0.0
+    let b1i = 0.0
+    let b2r = 0.0
+    let b2i = 0.0
+    let k: u64 = 0u64
+    while k < 6u64 {
+        let cj = c[5u64 - k]
+        let tr = cj + (xr * b1r - xi_im * b1i) - b2r
+        let ti = (xr * b1i + xi_im * b1r) - b2i
+        b2r = b1r
+        b2i = b1i
+        b1r = tr
+        b1i = ti
+        k += 1u64
+    }
+    let sr = s2x * ch2e
+    let si = c2x * sh2e
+    (b1r * sr - b1i * si, b1r * si + b1i * sr)
+}
+
+priv fn tm_forward(lat: f64, dlon: f64) -> (f64, f64) {
+    let phi = lat * DEG_TO_RAD
+    let lam = dlon * DEG_TO_RAD
+    let tau = std.f64.tan(phi)
+    let taup = taupf(tau)
+    let slam = std.f64.sin(lam)
+    let clam = std.f64.cos(lam)
+    let xip = std.f64.atan2(taup, clam)
+    let etap = asinh_f64(slam / std.f64.hypot(taup, clam))
+    let d = clenshaw(UTM_ALPHA, xip, etap)
+    let xi = xip + d.0
+    let eta = etap + d.1
+    (UTM_K0 * WGS84_A1 * eta, UTM_K0 * WGS84_A1 * xi)
+}
+
+priv fn tm_reverse(x: f64, y: f64) -> (f64, f64) {
+    let xi = y / (UTM_K0 * WGS84_A1)
+    let eta = x / (UTM_K0 * WGS84_A1)
+    let d = clenshaw(UTM_BETA, xi, eta)
+    let xip = xi - d.0
+    let etap = eta - d.1
+    let sc = std.f64.sin_cos(xip)
+    let sxip = sc.0
+    let cxip = sc.1
+    let sheta = sinh_f64(etap)
+    let taup = sxip / std.f64.hypot(sheta, cxip)
+    let tau = tauf(taup)
+    let lat = std.f64.atan(tau) * RAD_TO_DEG
+    let dlon = std.f64.atan2(sheta, cxip) * RAD_TO_DEG
+    (lat, dlon)
+}
+
+priv fn utm_central_meridian(zone: u32) -> f64 {
+    zone.to_f64() * 6.0 - 183.0
+}
+
+priv fn utm_forward_zone(lat: f64, lon: f64, zone: u32, north: bool) -> (f64, f64) {
+    let dlon = lon - utm_central_meridian(zone)
+    let p = tm_forward(lat, dlon)
+    let fold = if north { 0.0 } else { UTM_FN }
+    (UTM_FE + p.0, fold + p.1)
+}
+
+priv fn utm_inverse_zone(zone: u32, north: bool, easting: f64, northing: f64) -> (f64, f64) {
+    let x = easting - UTM_FE
+    let fold = if north { 0.0 } else { UTM_FN }
+    let y = northing - fold
+    let p = tm_reverse(x, y)
+    (p.0, utm_central_meridian(zone) + p.1)
+}
+
+// ---- Web Mercator (EPSG:3857) ----
+
+priv fn merc_forward(lon: f64, lat: f64) -> (f64, f64) {
+    let x = WGS84_A * lon * DEG_TO_RAD
+    let lat_clamped = std.f64.max(-85.051_128_779_806_6, std.f64.min(85.051_128_779_806_6, lat))
+    let y = WGS84_A * std.f64.ln(std.f64.tan(PI / 4.0 + lat_clamped * DEG_TO_RAD / 2.0))
+    (x, y)
+}
+
+priv fn merc_inverse(x: f64, y: f64) -> (f64, f64) {
+    let lon = (x / WGS84_A) * RAD_TO_DEG
+    let lat = (2.0 * std.f64.atan(std.f64.exp(y / WGS84_A)) - PI / 2.0) * RAD_TO_DEG
+    (lon, lat)
+}
+
+// ---- Albers Equal Area Conic (ellipsoidal, GRS80) ----
+
+@derive(Copy)
+priv struct AlbersParams {
+    lat0: f64
+    lon0: f64
+    lat1: f64
+    lat2: f64
+    x0: f64
+    y0: f64
+}
+
+priv fn albers_params(epsg: i64) -> AlbersParams {
+    if epsg == 3083i64 {
+        AlbersParams { lat0: 18.0, lon0: -100.0, lat1: 27.5, lat2: 35.0, x0: 1_500_000.0, y0: 6_000_000.0 }
+    } else {
+        // EPSG:5070 NAD83 / Conus Albers
+        AlbersParams { lat0: 23.0, lon0: -96.0, lat1: 29.5, lat2: 45.5, x0: 0.0, y0: 0.0 }
+    }
+}
+
+priv fn albers_q(phi: f64) -> f64 {
+    let e = std.f64.sqrt(GRS80_E2)
+    let s = std.f64.sin(phi)
+    let es = e * s
+    (1.0 - GRS80_E2) * (s / (1.0 - es * es) - (1.0 / (2.0 * e)) * std.f64.ln((1.0 - es) / (1.0 + es)))
+}
+
+priv fn albers_m(phi: f64) -> f64 {
+    let s = std.f64.sin(phi)
+    std.f64.cos(phi) / std.f64.sqrt(1.0 - GRS80_E2 * s * s)
+}
+
+priv fn albers_forward(lon: f64, lat: f64, p: AlbersParams) -> (f64, f64) {
+    let phi = lat * DEG_TO_RAD
+    let phi0 = p.lat0 * DEG_TO_RAD
+    let phi1 = p.lat1 * DEG_TO_RAD
+    let phi2 = p.lat2 * DEG_TO_RAD
+    let lam = lon * DEG_TO_RAD
+    let lam0 = p.lon0 * DEG_TO_RAD
+    let m1 = albers_m(phi1)
+    let m2 = albers_m(phi2)
+    let q0 = albers_q(phi0)
+    let q1 = albers_q(phi1)
+    let q2 = albers_q(phi2)
+    let q = albers_q(phi)
+    let n = (m1 * m1 - m2 * m2) / (q2 - q1)
+    let c = m1 * m1 + n * q1
+    let rho = GRS80_A * std.f64.sqrt(c - n * q) / n
+    let rho0 = GRS80_A * std.f64.sqrt(c - n * q0) / n
+    let theta = n * (lam - lam0)
+    let x = p.x0 + rho * std.f64.sin(theta)
+    let y = p.y0 + rho0 - rho * std.f64.cos(theta)
+    (x, y)
+}
+
+priv fn albers_inverse(x: f64, y: f64, p: AlbersParams) -> (f64, f64) {
+    let phi0 = p.lat0 * DEG_TO_RAD
+    let phi1 = p.lat1 * DEG_TO_RAD
+    let phi2 = p.lat2 * DEG_TO_RAD
+    let m1 = albers_m(phi1)
+    let m2 = albers_m(phi2)
+    let q0 = albers_q(phi0)
+    let q1 = albers_q(phi1)
+    let q2 = albers_q(phi2)
+    let n = (m1 * m1 - m2 * m2) / (q2 - q1)
+    let c = m1 * m1 + n * q1
+    let rho0 = GRS80_A * std.f64.sqrt(c - n * q0) / n
+    let dx = x - p.x0
+    let dy = rho0 - (y - p.y0)
+    let rho = std.f64.hypot(dx, dy)
+    let theta = std.f64.atan2(dx, dy)
+    let q = (c - (rho * n / GRS80_A) * (rho * n / GRS80_A)) / n
+    // Invert q(phi) by Newton iteration.
+    let phi = std.f64.asin(std.f64.max(-1.0, std.f64.min(1.0, q / 2.0)))
+    let i: u64 = 0u64
+    while i < 12u64 {
+        let qc = albers_q(phi)
+        let s = std.f64.sin(phi)
+        let cphi = std.f64.cos(phi)
+        let den = 1.0 - GRS80_E2 * s * s
+        let dq = 2.0 * (1.0 - GRS80_E2) * cphi / (den * den)
+        if dq == 0.0 { i = 12u64 } else {
+            phi = phi + (q - qc) / dq
+            i += 1u64
+        }
+    }
+    let lam = p.lon0 * DEG_TO_RAD + theta / n
+    (lam * RAD_TO_DEG, phi * RAD_TO_DEG)
+}
+
+// ---- Lambert Conformal Conic 2SP (EPSG:3089, GRS80, US survey feet) ----
+
+const US_SURVEY_FOOT: f64 = 0.304_800_609_601_219
+
+@derive(Copy)
+priv struct LccParams {
+    lat0: f64
+    lon0: f64
+    lat1: f64
+    lat2: f64
+    x0: f64
+    y0: f64
+}
+
+priv fn lcc_params_3089() -> LccParams {
+    LccParams {
+        lat0: 36.333_333_333_333_3,
+        lon0: -85.75,
+        lat1: 37.083_333_333_333_3,
+        lat2: 38.666_666_666_666_7,
+        x0: 1_500_000.0 * US_SURVEY_FOOT,
+        y0: 999_999.999_898_4 * US_SURVEY_FOOT,
+    }
+}
+
+priv fn lcc_m(phi: f64) -> f64 {
+    let s = std.f64.sin(phi)
+    std.f64.cos(phi) / std.f64.sqrt(1.0 - GRS80_E2 * s * s)
+}
+
+priv fn lcc_t(phi: f64) -> f64 {
+    let e = std.f64.sqrt(GRS80_E2)
+    let es = e * std.f64.sin(phi)
+    std.f64.tan(PI / 4.0 - phi / 2.0) / std.f64.pow((1.0 - es) / (1.0 + es), e / 2.0)
+}
+
+priv fn lcc_forward(lon: f64, lat: f64, p: LccParams) -> (f64, f64) {
+    let phi = lat * DEG_TO_RAD
+    let phi0 = p.lat0 * DEG_TO_RAD
+    let phi1 = p.lat1 * DEG_TO_RAD
+    let phi2 = p.lat2 * DEG_TO_RAD
+    let m1 = lcc_m(phi1)
+    let m2 = lcc_m(phi2)
+    let t1 = lcc_t(phi1)
+    let t2 = lcc_t(phi2)
+    let n = (std.f64.ln(m1) - std.f64.ln(m2)) / (std.f64.ln(t1) - std.f64.ln(t2))
+    let f = m1 / (n * std.f64.pow(t1, n))
+    let rho = GRS80_A * f * std.f64.pow(lcc_t(phi), n)
+    let rho0 = GRS80_A * f * std.f64.pow(lcc_t(phi0), n)
+    let theta = n * (lon * DEG_TO_RAD - p.lon0 * DEG_TO_RAD)
+    (p.x0 + rho * std.f64.sin(theta), p.y0 + rho0 - rho * std.f64.cos(theta))
+}
+
+priv fn lcc_inverse(x: f64, y: f64, p: LccParams) -> (f64, f64) {
+    let phi0 = p.lat0 * DEG_TO_RAD
+    let phi1 = p.lat1 * DEG_TO_RAD
+    let phi2 = p.lat2 * DEG_TO_RAD
+    let m1 = lcc_m(phi1)
+    let m2 = lcc_m(phi2)
+    let t1 = lcc_t(phi1)
+    let t2 = lcc_t(phi2)
+    let n = (std.f64.ln(m1) - std.f64.ln(m2)) / (std.f64.ln(t1) - std.f64.ln(t2))
+    let f = m1 / (n * std.f64.pow(t1, n))
+    let rho0 = GRS80_A * f * std.f64.pow(lcc_t(phi0), n)
+    let dx = x - p.x0
+    let dy = rho0 - (y - p.y0)
+    let rho = std.f64.hypot(dx, dy)
+    let theta = std.f64.atan2(dx, dy)
+    let e = std.f64.sqrt(GRS80_E2)
+    let t = std.f64.pow(rho / (GRS80_A * f), 1.0 / n)
+    let phi = PI / 2.0 - 2.0 * std.f64.atan(t)
+    let i: u64 = 0u64
+    while i < 12u64 {
+        let es = e * std.f64.sin(phi)
+        let phi_next = PI / 2.0 - 2.0 * std.f64.atan(t * std.f64.pow((1.0 - es) / (1.0 + es), e / 2.0))
+        if std.f64.abs(phi_next - phi) < 1e-14 { phi = phi_next; i = 12u64 } else { phi = phi_next; i += 1u64 }
+    }
+    let lon = p.lon0 * DEG_TO_RAD + theta / n
+    (lon * RAD_TO_DEG, phi * RAD_TO_DEG)
+}
+
+// ---- Generic transform ----
+
+priv fn to_lonlat(crs: Crs, x: f64, y: f64) -> (f64, f64) fails { ShedError } {
+    let e = crs.epsg
+    if e == 4326i64 || e == 4269i64 {
+        return ((x, y))
+    }
+    if e == 3857i64 {
+        let p = merc_inverse(x, y)
+        return ((p.0, p.1))
+    }
+    if e >= 32601i64 && e <= 32660i64 {
+        let p = utm_inverse_zone((e - 32600i64).to_u32(), true, x, y)
+        return ((p.1, p.0))
+    }
+    if e >= 32701i64 && e <= 32760i64 {
+        let p = utm_inverse_zone((e - 32700i64).to_u32(), false, x, y)
+        return ((p.1, p.0))
+    }
+    if e == 3083i64 || e == 5070i64 {
+        let p = albers_inverse(x, y, albers_params(e))
+        return ((p.0, p.1))
+    }
+    if e == 3089i64 {
+        let p = lcc_inverse(x, y, lcc_params_3089())
+        return ((p.0, p.1))
+    }
+    fail unsupported_crs(crs)
+}
+
+priv fn from_lonlat(crs: Crs, lon: f64, lat: f64) -> (f64, f64) fails { ShedError } {
+    let e = crs.epsg
+    if e == 4326i64 || e == 4269i64 {
+        return ((lon, lat))
+    }
+    if e == 3857i64 {
+        let p = merc_forward(lon, lat)
+        return ((p.0, p.1))
+    }
+    if e >= 32601i64 && e <= 32660i64 {
+        let p = utm_forward_zone(lat, lon, (e - 32600i64).to_u32(), true)
+        return ((p.0, p.1))
+    }
+    if e >= 32701i64 && e <= 32760i64 {
+        let p = utm_forward_zone(lat, lon, (e - 32700i64).to_u32(), false)
+        return ((p.0, p.1))
+    }
+    if e == 3083i64 || e == 5070i64 {
+        let p = albers_forward(lon, lat, albers_params(e))
+        return ((p.0, p.1))
+    }
+    if e == 3089i64 {
+        let p = lcc_forward(lon, lat, lcc_params_3089())
+        return ((p.0, p.1))
+    }
+    fail unsupported_crs(crs)
+}
+
+/// Transform one point. `always_xy` matches pyproj's Transformer flag: when false,
+/// geographic EPSG:4326/4269 coordinates use authority axis order (latitude, longitude).
+pub fn transform_point(
+    src: Crs, dst: Crs, x: f64, y: f64, always_xy: bool,
+) -> (f64, f64) fails { ShedError } {
+    if !crs_supported(src) { fail unsupported_crs(src) }
+    if !crs_supported(dst) { fail unsupported_crs(dst) }
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) {
+        fail ShedError.BadInput("cannot transform non-finite coordinate")
+    }
+    // Source -> internal (lon, lat) or projected easting/northing.
+    let sx = x
+    let sy = y
+    if src.geographic && !always_xy {
+        // Authority order is (lat, lon): swap into (lon, lat).
+        let t = sx
+        sx = sy
+        sy = t
+    }
+    // Convert source to lon/lat.
+    let ll = if src.geographic {
+        (sx, sy)
+    } else {
+        let r = to_lonlat(src, sx, sy)?
+        r
+    }
+    // lon/lat -> destination internal.
+    let out = if dst.geographic {
+        (ll.0, ll.1)
+    } else {
+        let r = from_lonlat(dst, ll.0, ll.1)?
+        r
+    }
+    let ox = out.0
+    let oy = out.1
+    if dst.geographic && !always_xy {
+        // Authority order is (lat, lon): swap from (lon, lat).
+        let t = ox
+        ox = oy
+        oy = t
+    }
+    ((ox, oy))
+}
+
+/// Transform arrays of points; equivalent to `pysheds.projection.transform`.
+pub fn transform(
+    src: Crs, dst: Crs, xs: [f64], ys: [f64], always_xy: bool,
+) -> (Vec<f64>, Vec<f64>) fails { ShedError } {
+    if xs.len() != ys.len() { fail ShedError.BadInput("x and y arrays must have the same length") }
+    if !crs_supported(src) { fail unsupported_crs(src) }
+    if !crs_supported(dst) { fail unsupported_crs(dst) }
+    let n = xs.len()
+    let out_x = Vec.with_capacity<f64>(n)
+    let out_y = Vec.with_capacity<f64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let p = transform_point(src, dst, xs[i], ys[i], always_xy)?
+        out_x.push(p.0)
+        out_y.push(p.1)
+        i += 1u64
+    }
+    (out_x, out_y)
+}
+
+/// Stateless transformer wrapper mirroring pyproj's cached Transformer interface.
+pub struct Transformer {
+    pub src: Crs
+    pub dst: Crs
+    pub always_xy: bool
+}
+
+pub fn Transformer.new(src: Crs, dst: Crs, always_xy: bool) -> Transformer fails { ShedError } {
+    if !crs_supported(src) { fail unsupported_crs(src) }
+    if !crs_supported(dst) { fail unsupported_crs(dst) }
+    (Transformer { src: src.clone(), dst: dst.clone(), always_xy })
+}
+
+pub fn Transformer.transform(t: Transformer, x: f64, y: f64) -> (f64, f64) fails { ShedError } {
+    transform_point(t.src, t.dst, x, y, t.always_xy)?
+}
+
+/// Compatibility no-op: bloodsheds transforms are pure/deterministic and need no cache.
+pub fn cache_clear() -> () {
+}
+
+pub fn cache_size() -> u64 {
+    0u64
+}

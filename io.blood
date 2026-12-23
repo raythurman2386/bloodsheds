@@ -1,0 +1,31 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bloodsheds contributors
+// SPDX-FileCopyrightText: Copyright (c) 2016 Matt Bartos and pysheds contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// `bloodsheds.io`: mirrors the `pysheds.io` module surface (bytes/text in, Raster/bytes out).
+namespace bloodsheds.io
+
+pub fn read_ascii(
+    text: str, opts: bloodsheds.ReadAsciiOptions,
+) -> bloodsheds.Raster fails { bloodsheds.ShedError } {
+    bloodsheds.read_ascii_text(text, opts)?
+}
+
+pub fn to_ascii(
+    data: bloodsheds.Raster, target_view: Option<bloodsheds.ViewFinder>,
+    opts: bloodsheds.WriteAsciiOptions,
+) -> str fails { bloodsheds.ShedError } {
+    bloodsheds.to_ascii_text(data, target_view, opts)?
+}
+
+pub fn read_raster(
+    bytes: [u8], opts: bloodsheds.ReadRasterOptions,
+) -> bloodsheds.Raster fails { bloodsheds.ShedError } {
+    bloodsheds.read_raster_bytes(bytes, opts)?
+}
+
+pub fn to_raster(
+    data: bloodsheds.Raster, target_view: Option<bloodsheds.ViewFinder>,
+    opts: bloodsheds.WriteRasterOptions,
+) -> Vec<u8> fails { bloodsheds.ShedError } {
+    bloodsheds.to_raster_bytes(data, target_view, opts)?
+}

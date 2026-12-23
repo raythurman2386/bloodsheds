@@ -1,0 +1,365 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bloodsheds contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// CLI argument parsing and host I/O helpers for `bloodsheds-cli`.
+namespace bloodsheds_cli
+
+@derive(Show)
+pub struct CliError {
+    pub message: str
+}
+
+fn fail_cli(msg: str) -> () fails { CliError } {
+    fail CliError { message: msg.clone() }
+}
+
+pub fn shed_err(e: bloodsheds.ShedError) -> CliError {
+    CliError { message: bloodsheds.ShedError.message(e) }
+}
+
+fn str_contains(list: [str], want: str) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i] == want { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn split_eq(arg: str) -> (str, Option<str>) {
+    let n = arg.len()
+    let i: u64 = 0u64
+    while i < n {
+        if arg.byte(i) == 61u8 {
+            return (arg[0u64..i].clone(), Option.Some(arg[i + 1u64..n].clone()))
+        }
+        i += 1u64
+    }
+    (arg.clone(), Option.None)
+}
+
+/// Return the value for `--name value` or `--name=value`.
+pub fn flag_value(args: [str], name: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a.starts_with("--") {
+            let body = a[2u64..a.len()].clone()
+            let kv = split_eq(body)
+            if kv.0 == name {
+                match kv.1 {
+                    .Some(v) => return .Some(v),
+                    .None => {
+                        if i + 1u64 < args.len() { return .Some(args[i + 1u64].clone()) }
+                        return .None
+                    },
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn flag_present(args: [str], name: str) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a.starts_with("--") {
+            let body = a[2u64..a.len()].clone()
+            let kv = split_eq(body)
+            if kv.0 == name { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Positional arguments after removing recognized flags and their values.
+pub fn positional_args(
+    args: [str], value_flags: [str], bool_flags: [str],
+) -> Vec<str> fails { CliError } {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a.starts_with("--") {
+            let body = a[2u64..a.len()].clone()
+            let kv = split_eq(body)
+            let key = kv.0
+            if str_contains(bool_flags, key) {
+                if kv.1 is .Some(_) { fail_cli("boolean flag --$key does not take a value")? }
+                i += 1u64
+            } else if str_contains(value_flags, key) {
+                match kv.1 {
+                    .Some(_) => i += 1u64,
+                    .None => {
+                        if i + 1u64 >= args.len() { fail_cli("flag --$key requires a value")? }
+                        i += 2u64
+                    },
+                }
+            } else {
+                fail_cli("unknown flag --$key")?
+            }
+        } else if a.starts_with("-") && a.len() > 1u64 && !((a.byte(1u64) >= 48u8 && a.byte(1u64) <= 57u8) || a.byte(1u64) == 46u8) {
+            fail_cli("unknown flag $a")?
+        } else {
+            out.push(a.clone())
+            i += 1u64
+        }
+    }
+    out
+}
+
+pub fn req_flag(args: [str], name: str) -> str fails { CliError } {
+    match flag_value(args, name) {
+        .Some(v) => v,
+        .None => fail CliError { message: "missing required flag --$name" },
+    }
+}
+
+pub fn flag_str(args: [str], name: str, default: str) -> str {
+    match flag_value(args, name) {
+        .Some(v) => v,
+        .None => default.clone(),
+    }
+}
+
+pub fn flag_f64(args: [str], name: str, default: f64) -> f64 fails { CliError } {
+    match flag_value(args, name) {
+        .None => default,
+        .Some(v) => try { bloodsheds.parse_float_token(v)? } catch {
+            bloodsheds.ShedError.Parse { .. } => fail CliError { message: "invalid number for --$name: $v" },
+            _ => fail CliError { message: "invalid number for --$name: $v" },
+        },
+    }
+}
+
+pub fn flag_opt_f64(args: [str], name: str) -> Option<f64> fails { CliError } {
+    match flag_value(args, name) {
+        .None => .None,
+        .Some(v) => {
+            let x = try { bloodsheds.parse_float_token(v)? } catch {
+                bloodsheds.ShedError.Parse { .. } => fail CliError { message: "invalid number for --$name: $v" },
+                _ => fail CliError { message: "invalid number for --$name: $v" },
+            }
+            .Some(x)
+        },
+    }
+}
+
+pub fn flag_u64(args: [str], name: str, default: u64) -> u64 fails { CliError } {
+    match flag_value(args, name) {
+        .None => default,
+        .Some(v) => try { bloodsheds.parse_u64_token(v)? } catch {
+            bloodsheds.ShedError.Parse { .. } => fail CliError { message: "invalid integer for --$name: $v" },
+            _ => fail CliError { message: "invalid integer for --$name: $v" },
+        },
+    }
+}
+
+pub fn flag_opt_u64(args: [str], name: str) -> Option<u64> fails { CliError } {
+    match flag_value(args, name) {
+        .None => .None,
+        .Some(v) => {
+            let x = try { bloodsheds.parse_u64_token(v)? } catch {
+                bloodsheds.ShedError.Parse { .. } => fail CliError { message: "invalid integer for --$name: $v" },
+                _ => fail CliError { message: "invalid integer for --$name: $v" },
+            }
+            .Some(x)
+        },
+    }
+}
+
+pub fn parse_dirmap(text: str) -> [i64; 8] fails { CliError } {
+    let parts = text.split(",")
+    if parts.len() != 8u64 { fail_cli("dirmap must have 8 comma-separated integers")? }
+    let out: [i64; 8] = [64i64, 128, 1, 2, 4, 8, 16, 32]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        out[i] = try { bloodsheds.parse_i64_token(parts[i])? } catch {
+            bloodsheds.ShedError.Parse { .. } => fail CliError { message: "invalid dirmap entry: ${parts[i]}" },
+            _ => fail CliError { message: "invalid dirmap entry: ${parts[i]}" },
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn flag_dirmap(args: [str]) -> [i64; 8] fails { CliError } {
+    match flag_value(args, "dirmap") {
+        .None => bloodsheds.DEFAULT_DIRMAP,
+        .Some(t) => parse_dirmap(t)?,
+    }
+}
+
+pub fn flag_routing(args: [str]) -> bloodsheds.Routing fails { CliError } {
+    let t = flag_str(args, "routing", "d8")
+    try { bloodsheds.parse_routing(t)? } catch {
+        e => fail CliError { message: bloodsheds.ShedError.message(e) },
+    }
+}
+
+pub fn flag_algorithm(args: [str]) -> bloodsheds.Algorithm fails { CliError } {
+    let t = flag_str(args, "algorithm", "iterative")
+    try { bloodsheds.parse_algorithm(t)? } catch {
+        e => fail CliError { message: bloodsheds.ShedError.message(e) },
+    }
+}
+
+pub fn flag_xytype(args: [str]) -> bloodsheds.XyType fails { CliError } {
+    let t = flag_str(args, "xytype", "coordinate")
+    try { bloodsheds.parse_xytype(t)? } catch {
+        e => fail CliError { message: bloodsheds.ShedError.message(e) },
+    }
+}
+
+pub fn flag_snap(args: [str]) -> str fails { CliError } {
+    let t = flag_str(args, "snap", "corner")
+    try { bloodsheds.parse_snap(t)? } catch {
+        e => fail CliError { message: bloodsheds.ShedError.message(e) },
+    }
+}
+
+pub fn flag_interp(args: [str]) -> bloodsheds.Interpolation fails { CliError } {
+    let t = flag_str(args, "interpolation", "nearest")
+    try { bloodsheds.Interpolation.from_name(t)? } catch {
+        e => fail CliError { message: bloodsheds.ShedError.message(e) },
+    }
+}
+
+pub fn flag_crs(args: [str], name: str) -> bloodsheds.Crs fails { CliError } {
+    let t = req_flag(args, name)?
+    try { bloodsheds.Crs.parse(t)? } catch {
+        e => fail CliError { message: bloodsheds.ShedError.message(e) },
+    }
+}
+
+pub fn flag_opt_crs(args: [str], name: str) -> Option<bloodsheds.Crs> fails { CliError } {
+    match flag_value(args, name) {
+        .None => .None,
+        .Some(t) => {
+            let c = try { bloodsheds.Crs.parse(t)? } catch {
+                e => fail CliError { message: bloodsheds.ShedError.message(e) },
+            }
+            .Some(c)
+        },
+    }
+}
+
+// ---- File I/O ----
+
+pub fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { CliError } {
+    try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => fail CliError { message: "cannot read '$path': $kind" },
+    }
+}
+
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { CliError } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail CliError { message: "cannot read '$path': $kind" },
+        std.Malformed { .. } => fail CliError { message: "'$path' is not valid UTF-8" },
+    }
+}
+
+pub fn write_bytes(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { CliError } {
+    try { std.sys.Fs.write(path, bytes)? } catch {
+        std.sys.IoError { kind, .. } => fail CliError { message: "cannot write '$path': $kind" },
+    }
+}
+
+pub fn write_text(path: str, text: str) needs { std.sys.Fs } fails { CliError } {
+    try { std.sys.Fs.write(path, std.bytes.of_str(text))? } catch {
+        std.sys.IoError { kind, .. } => fail CliError { message: "cannot write '$path': $kind" },
+    }
+}
+
+pub fn ends_with_ci(path: str, suffix: str) -> bool {
+    let p = bloodsheds.ascii_lower(path)
+    let s = bloodsheds.ascii_lower(suffix)
+    p.ends_with(s)
+}
+
+pub fn load_raster(path: str, band: u64, crs_override: Option<bloodsheds.Crs>) -> bloodsheds.Raster needs { std.sys.Fs } fails { CliError } {
+    if ends_with_ci(path, ".asc") {
+        let text = read_text(path)?
+        let o = bloodsheds.ReadAsciiOptions.default()
+        o.dtype = bloodsheds.Dtype.F64
+        match crs_override {
+            .Some(c) => { o.crs = c.clone() },
+            .None => {},
+        }
+        return try { bloodsheds.read_ascii_text(text, o)? } catch {
+            e => fail shed_err(e),
+        }
+    }
+    let bytes = read_bytes(path)?
+    let o = bloodsheds.ReadRasterOptions.default()
+    o.band = band
+    try { bloodsheds.read_raster_bytes(bytes.view_of(), o)? } catch {
+        e => fail shed_err(e),
+    }
+}
+
+pub fn save_raster(path: str, r: bloodsheds.Raster, wopts: bloodsheds.WriteRasterOptions) needs { std.sys.Fs } fails { CliError } {
+    if ends_with_ci(path, ".asc") {
+        let ao = bloodsheds.WriteAsciiOptions.default()
+        ao.interpolation = wopts.interpolation
+        ao.apply_input_mask = wopts.apply_input_mask
+        ao.apply_output_mask = wopts.apply_output_mask
+        ao.inherit_nodata = wopts.inherit_nodata
+        ao.affine = wopts.affine
+        ao.shape = wopts.shape
+        ao.crs = match wopts.crs { .Some(c) => Option.Some(c.clone()), .None => Option.None }
+        ao.mask = match wopts.mask { .Some(m) => Option.Some(m.clone()), .None => Option.None }
+        ao.nodata = wopts.nodata
+        ao.dtype = wopts.dtype
+        ao.inherit_metadata = wopts.inherit_metadata
+        ao.new_metadata = wopts.new_metadata
+        let text = try { bloodsheds.to_ascii_text(r, .None, ao)? } catch {
+            e => fail shed_err(e),
+        }
+        write_text(path, text)?
+    } else {
+        let bytes = try { bloodsheds.to_raster_bytes(r, .None, wopts)? } catch {
+            e => fail shed_err(e),
+        }
+        write_bytes(path, bytes)?
+    }
+}
+
+pub fn write_stdout(text: str) needs { std.sys.Stdio } fails { CliError } {
+    let line = "$text\n"
+    try { std.sys.Stdio.write_out(std.bytes.of_str(line))? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "cannot write stdout" },
+    }
+}
+
+pub fn write_stdout_bytes(bytes: Vec<u8>) needs { std.sys.Stdio } fails { CliError } {
+    try { std.sys.Stdio.write_out(bytes.view_of())? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "cannot write stdout" },
+    }
+}
+
+/// Load a raster keeping all TIFF bands (used for 8-band MFD flow-direction files).
+pub fn load_raster_multi(path: str, crs_override: Option<bloodsheds.Crs>) -> bloodsheds.Raster needs { std.sys.Fs } fails { CliError } {
+    if ends_with_ci(path, ".asc") { return load_raster(path, 1u64, crs_override)? }
+    let bytes = read_bytes(path)?
+    let hdr = try { bloodsheds.tiff_parse_header(bytes.view_of())? } catch { e => fail shed_err(e) }
+    if hdr.samples <= 1u64 {
+        let o = bloodsheds.ReadRasterOptions.default()
+        return try { bloodsheds.read_raster_bytes(bytes.view_of(), o)? } catch { e => fail shed_err(e) }
+    }
+    let first = try { bloodsheds.tiff_decode_band(bytes.view_of(), hdr, 1u64)? } catch { e => fail shed_err(e) }
+    let data: Vec<f64> = Vec.with_capacity<f64>(first.len() * hdr.samples)
+    for v in first { data.push(v) }
+    let b: u64 = 2u64
+    while b <= hdr.samples {
+        let vals = try { bloodsheds.tiff_decode_band(bytes.view_of(), hdr, b)? } catch { e => fail shed_err(e) }
+        for v in vals { data.push(v) }
+        b += 1u64
+    }
+    let mask = Vec.filled(hdr.height * hdr.width, 1u8)
+    let nodata = match hdr.nodata { .Some(v) => v, .None => 0.0 }
+    let vf = try { bloodsheds.ViewFinder.new(hdr.affine, hdr.height, hdr.width, Option.Some(mask), nodata, hdr.crs.clone())? } catch { e => fail shed_err(e) }
+    try { bloodsheds.Raster.new(data, hdr.samples, vf, hdr.dtype, bloodsheds.Metadata.default())? } catch { e => fail shed_err(e) }
+}

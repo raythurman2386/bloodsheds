@@ -1,0 +1,839 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bloodsheds contributors
+// SPDX-FileCopyrightText: Copyright (c) 2016 Matt Bartos and pysheds contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Core value types, errors, affine/CRS records, ViewFinder and Raster containers.
+///
+/// `bloodsheds` is a pure-Blood port of the active pysheds 0.5 modules (`sgrid`, `sview`,
+/// `io`, `projection`). Values are stored as `f64` with an explicit `Dtype` tag so that
+/// integer, boolean and floating output semantics are preserved without NumPy. Raster masks
+/// are 0/1 byte arrays owned by the `ViewFinder`.
+namespace bloodsheds
+
+/// Typed failure returned by every fallible bloodsheds operation.
+@derive(Eq, Show)
+pub enum ShedError {
+    Io(str)
+    Parse(str)
+    Unsupported(str)
+    BadInput(str)
+    OutOfBounds(str)
+    NotImplemented(str)
+}
+
+/// Human-readable message for a failure.
+pub fn ShedError.message(e: ShedError) -> str {
+    match e {
+        ShedError.Io(m) => m.clone(),
+        ShedError.Parse(m) => m.clone(),
+        ShedError.Unsupported(m) => m.clone(),
+        ShedError.BadInput(m) => m.clone(),
+        ShedError.OutOfBounds(m) => m.clone(),
+        ShedError.NotImplemented(m) => m.clone(),
+    }
+}
+
+/// NumPy-like scalar dtypes tracked by bloodsheds rasters.
+@derive(Copy, Eq, Show)
+pub enum Dtype {
+    U8
+    I16
+    U16
+    U32
+    I32
+    I64
+    F32
+    F64
+    Bool
+}
+
+pub fn Dtype.name(d: Dtype) -> str {
+    match d {
+        Dtype.U8 => "uint8",
+        Dtype.I16 => "int16",
+        Dtype.U16 => "uint16",
+        Dtype.U32 => "uint32",
+        Dtype.I32 => "int32",
+        Dtype.I64 => "int64",
+        Dtype.F32 => "float32",
+        Dtype.F64 => "float64",
+        Dtype.Bool => "bool",
+    }
+}
+
+pub fn Dtype.from_name(name: str) -> Dtype fails { ShedError } {
+    if name == "uint8" || name == "u8" || name == "byte" { return Dtype.U8 }
+    if name == "int16" || name == "i16" { return Dtype.I16 }
+    if name == "uint16" || name == "u16" { return Dtype.U16 }
+    if name == "uint32" || name == "u32" { return Dtype.U32 }
+    if name == "int32" || name == "i32" { return Dtype.I32 }
+    if name == "int64" || name == "i64" { return Dtype.I64 }
+    if name == "float32" || name == "f32" { return Dtype.F32 }
+    if name == "float64" || name == "f64" || name == "float" { return Dtype.F64 }
+    if name == "bool" || name == "boolean" { return Dtype.Bool }
+    fail ShedError.BadInput("unknown dtype: ${name}")
+}
+
+pub fn Dtype.is_float(d: Dtype) -> bool {
+    match d {
+        Dtype.F32 | Dtype.F64 => true,
+        _ => false,
+    }
+}
+
+pub fn Dtype.is_integer(d: Dtype) -> bool {
+    match d {
+        Dtype.U8 | Dtype.I16 | Dtype.U16 | Dtype.U32 | Dtype.I32 | Dtype.I64 => true,
+        _ => false,
+    }
+}
+
+pub fn Dtype.is_signed(d: Dtype) -> bool {
+    match d {
+        Dtype.I16 | Dtype.I32 | Dtype.I64 => true,
+        _ => false,
+    }
+}
+
+pub fn Dtype.bits(d: Dtype) -> u64 {
+    match d {
+        Dtype.Bool => 8u64,
+        Dtype.U8 => 8u64,
+        Dtype.I16 | Dtype.U16 => 16u64,
+        Dtype.U32 | Dtype.I32 | Dtype.F32 => 32u64,
+        Dtype.I64 | Dtype.F64 => 64u64,
+    }
+}
+
+/// NumPy-like dtype ordering rank used by `View._override_dtype`.
+pub fn Dtype.rank(d: Dtype) -> u8 {
+    match d {
+        Dtype.Bool => 0u8,
+        Dtype.U8 => 1u8,
+        Dtype.I16 => 2u8,
+        Dtype.U16 => 3u8,
+        Dtype.I32 => 4u8,
+        Dtype.U32 => 5u8,
+        Dtype.F32 => 6u8,
+        Dtype.I64 => 7u8,
+        Dtype.F64 => 8u8,
+    }
+}
+
+/// Minimal dtype needed to represent a numeric nodata scalar (`np.min_scalar_type`).
+pub fn min_scalar_type(v: f64) -> Dtype {
+    if std.f64.is_nan(v) || std.f64.is_infinite(v) { return Dtype.F32 }
+    if v == 0.0 || v == 1.0 { return Dtype.U8 }
+    if v >= 0.0 && v <= 255.0 && std.f64.floor(v) == v { return Dtype.U8 }
+    if v >= -128.0 && v <= 127.0 && std.f64.floor(v) == v { return Dtype.I16 }
+    if v >= 0.0 && v <= 65_535.0 && std.f64.floor(v) == v { return Dtype.U16 }
+    if v >= -2_147_483_648.0 && v <= 2_147_483_647.0 && std.f64.floor(v) == v { return Dtype.I32 }
+    Dtype.F64
+}
+
+/// Coerce a value to the storage range/cast rules of `d` (truncation toward zero for ints).
+pub fn cast_value(v: f64, d: Dtype) -> f64 {
+    match d {
+        Dtype.Bool => if v != 0.0 { 1.0 } else { 0.0 },
+        Dtype.U8 => {
+            let t = std.f64.trunc(v)
+            let m = std.f64.rem_euclid(t, 256.0)
+            m
+        },
+        Dtype.I16 => {
+            let t = std.f64.trunc(v)
+            let m = std.f64.rem_euclid(t, 65_536.0)
+            if m >= 32_768.0 { m - 65_536.0 } else { m }
+        },
+        Dtype.U16 => {
+            let t = std.f64.trunc(v)
+            std.f64.rem_euclid(t, 65_536.0)
+        },
+        Dtype.U32 => {
+            let t = std.f64.trunc(v)
+            std.f64.rem_euclid(t, 4_294_967_296.0)
+        },
+        Dtype.I32 => {
+            let t = std.f64.trunc(v)
+            let m = std.f64.rem_euclid(t, 4_294_967_296.0)
+            if m >= 2_147_483_648.0 { m - 4_294_967_296.0 } else { m }
+        },
+        Dtype.I64 => std.f64.trunc(v),
+        Dtype.F32 => v.to_f32().to_f64(),
+        Dtype.F64 => v,
+    }
+}
+
+/// 2-D affine transform matching `affine.Affine(a, b, c, d, e, f)`:
+/// `x' = a*x + b*y + c`, `y' = d*x + e*y + f`.
+@derive(Copy, Eq, Show)
+pub struct Affine {
+    pub a: f64
+    pub b: f64
+    pub c: f64
+    pub d: f64
+    pub e: f64
+    pub f: f64
+}
+
+pub fn Affine.new(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) -> Affine {
+    Affine { a, b, c, d, e, f }
+}
+
+pub fn Affine.identity() -> Affine {
+    Affine { a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: 1.0, f: 0.0 }
+}
+
+pub fn Affine.apply(m: Affine, x: f64, y: f64) -> (f64, f64) {
+    (m.a * x + m.b * y + m.c, m.d * x + m.e * y + m.f)
+}
+
+pub fn Affine.determinant(m: Affine) -> f64 {
+    m.a * m.e - m.b * m.d
+}
+
+/// Inverse transform; fails on a singular affine.
+pub fn Affine.inverse(m: Affine) -> Affine fails { ShedError } {
+    let det = m.determinant()
+    if det == 0.0 || !std.f64.is_finite(det) {
+        fail ShedError.BadInput("affine transform is singular")
+    }
+    let ia = m.e / det
+    let ib = -m.b / det
+    let id = -m.d / det
+    let ie = m.a / det
+    let ic = -(ia * m.c + ib * m.f)
+    let iff = -(id * m.c + ie * m.f)
+    Affine { a: ia, b: ib, c: ic, d: id, e: ie, f: iff }
+}
+
+/// Compose two affine transforms: `m.mul(n)` applies `n` first, then `m`.
+pub fn Affine.mul(m: Affine, n: Affine) -> Affine {
+    Affine {
+        a: m.a * n.a + m.b * n.d,
+        b: m.a * n.b + m.b * n.e,
+        c: m.a * n.c + m.b * n.f + m.c,
+        d: m.d * n.a + m.e * n.d,
+        e: m.d * n.b + m.e * n.e,
+        f: m.d * n.c + m.e * n.f + m.f,
+    }
+}
+
+pub fn Affine.to_tuple(m: Affine) -> (f64, f64, f64, f64, f64, f64) {
+    (m.a, m.b, m.c, m.d, m.e, m.f)
+}
+
+/// Coordinate reference system record. `epsg >= 0` identifies a supported EPSG code;
+/// otherwise `wkt` carries the original user-defined WKT (for which transforms fail with
+/// `Unsupported`).
+@derive(Eq, Show)
+pub struct Crs {
+    pub epsg: i64
+    pub wkt: str
+    pub geographic: bool
+}
+
+pub fn Crs.epsg_code(code: u32) -> Crs {
+    let geographic = (code >= 4000u32 && code <= 4999u32)
+    Crs { epsg: code.to_i64(), wkt: "", geographic }
+}
+
+pub fn Crs.unknown() -> Crs {
+    Crs { epsg: -1i64, wkt: "", geographic: false }
+}
+
+pub fn Crs.srs(c: Crs) -> str {
+    if c.epsg >= 0i64 {
+        let out = "EPSG:"
+        std.text.push_i64(mut out, c.epsg)
+        out
+    } else {
+        c.wkt.clone()
+    }
+}
+
+pub fn Crs.is_geographic(c: Crs) -> bool {
+    c.geographic
+}
+
+pub fn Crs.equals(c: Crs, other: Crs) -> bool {
+    if c.epsg >= 0i64 || other.epsg >= 0i64 {
+        c.epsg == other.epsg
+    } else {
+        c.wkt == other.wkt
+    }
+}
+
+/// Parse an EPSG string ("EPSG:4326", "epsg:32614"), an `init=epsg:...` string or WKT.
+pub fn Crs.parse(text: str) -> Crs fails { ShedError } {
+    let t = text.trim()
+    if t.len() == 0 { fail ShedError.BadInput("empty CRS") }
+    let lower = ascii_lower(t)
+    let code_text = if lower.starts_with("epsg:") {
+        t[5u64..t.len()].clone()
+    } else if lower.starts_with("epsg::") {
+        t[6u64..t.len()].clone()
+    } else if lower.starts_with("init=epsg:") {
+        t[10u64..t.len()].clone()
+    } else {
+        ""
+    }
+    if code_text.len() > 0 {
+        let code = try { std.num.parse_u64(code_text.trim())? } catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail ShedError.BadInput("bad EPSG code: ${text}"),
+        }
+        if code == 0u64 || code > 4_294_967_295u64 {
+            fail ShedError.BadInput("bad EPSG code: ${text}")
+        }
+        return Crs.epsg_code(code.to_u32())
+    }
+    let wkt = t.clone()
+    let upper = ascii_upper(t)
+    if upper.starts_with("PROJCS") || upper.starts_with("PROJCRS") || upper.starts_with("GEOGCS") || upper.starts_with("GEOGCRS") {
+        let geographic = upper.starts_with("GEOGCS") || upper.starts_with("GEOGCRS")
+        // Recognize a top-level EPSG authority when present (e.g. dem.tif / cogeo WKT).
+        let code = find_epsg_in_wkt(t)
+        if code is .Some(c) {
+            return Crs { epsg: c.to_i64(), wkt: "", geographic }
+        }
+        return Crs { epsg: -1i64, wkt, geographic }
+    }
+    fail ShedError.Unsupported("unsupported CRS string: ${text}")
+}
+
+fn find_substr(haystack: str, needle: str, start: u64) -> Option<u64> {
+    if needle.len() == 0u64 || start > haystack.len() { return .None }
+    if haystack.len() - start < needle.len() { return .None }
+    let i = start
+    while i + needle.len() <= haystack.len() {
+        let j: u64 = 0u64
+        let ok = true
+        while j < needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) { ok = false; j = needle.len() } else { j += 1u64 }
+        }
+        if ok { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+fn find_epsg_in_wkt(text: str) -> Option<u32> {
+    // Look for a top-level trailing AUTHORITY["EPSG","<code>"] or ID["EPSG",<code>].
+    let upper = ascii_upper(text)
+    let n = upper.len()
+    let last_at: Option<u64> = .None
+    let at: u64 = 0u64
+    while at < n {
+        let rel = find_substr(upper, "EPSG", at)
+        if rel is .Some(r) {
+            last_at = .Some(at + r)
+            at = at + r + 4u64
+        } else {
+            at = n
+        }
+    }
+    match last_at {
+        .None => .None,
+        .Some(p) => {
+            let q = p + 4u64
+            while q < n && (upper.byte(q) == 34u8 || upper.byte(q) == 44u8 || upper.byte(q) == 32u8 || upper.byte(q) == 93u8) {
+                q += 1u64
+            }
+            let start = q
+            while q < n && upper.byte(q) >= 48u8 && upper.byte(q) <= 57u8 { q += 1u64 }
+            if q == start || q - start > 9u64 { return .None }
+            // Only accept if everything after the code is closing quotes/brackets/space.
+            let r = q
+            while r < n {
+                let b = text.byte(r)
+                if b == 34u8 || b == 93u8 || b == 32u8 || b == 10u8 || b == 13u8 || b == 9u8 {
+                    r += 1u64
+                } else {
+                    return .None
+                }
+            }
+            let digits = text[start..q].clone()
+            let parsed = try { std.num.parse_u64(digits)? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => 0u64,
+            }
+            if parsed > 0u64 && parsed <= 4_294_967_295u64 { .Some(parsed.to_u32()) } else { .None }
+        },
+    }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let buf: Vec<u8> = std.bytes.of_str(s)
+    let i: u64 = 0u64
+    while i < buf.len() {
+        let b = buf[i]
+        if b >= 65u8 && b <= 90u8 { buf[i] = b + 32u8 }
+        i += 1u64
+    }
+    try { std.text.from_utf8(buf)? } catch { _ => s.clone() }
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let buf: Vec<u8> = std.bytes.of_str(s)
+    let i: u64 = 0u64
+    while i < buf.len() {
+        let b = buf[i]
+        if b >= 97u8 && b <= 122u8 { buf[i] = b - 32u8 }
+        i += 1u64
+    }
+    try { std.text.from_utf8(buf)? } catch { _ => s.clone() }
+}
+
+/// Hydrology metadata carried by Raster objects (mirrors pysheds `metadata` dict keys).
+@derive(Copy, Eq, Show)
+pub enum Routing {
+    D8
+    Dinf
+    Mfd
+}
+
+@derive(Copy, Eq, Show)
+pub struct Metadata {
+    pub has_dirmap: bool
+    pub dirmap: [i64; 8]
+    pub routing: Routing
+    pub flats: f64
+    pub pits: f64
+}
+
+pub const DEFAULT_DIRMAP: [i64; 8] = [64i64, 128i64, 1i64, 2i64, 4i64, 8i64, 16i64, 32i64]
+
+pub fn Metadata.default() -> Metadata {
+    Metadata {
+        has_dirmap: true,
+        dirmap: DEFAULT_DIRMAP,
+        routing: .D8,
+        flats: -1.0,
+        pits: -2.0,
+    }
+}
+
+pub fn Routing.name(r: Routing) -> str {
+    match r {
+        Routing.D8 => "d8",
+        Routing.Dinf => "dinf",
+        Routing.Mfd => "mfd",
+    }
+}
+
+pub fn parse_routing(name: str) -> Routing fails { ShedError } {
+    let l = ascii_lower(name)
+    if l == "d8" { return .D8 }
+    if l == "dinf" || l == "d-infinity" || l == "d_infinity" { return .Dinf }
+    if l == "mfd" { return .Mfd }
+    fail ShedError.BadInput("Routing method must be one of: `d8`, `dinf`, `mfd`")
+}
+
+/// Spatial reference system for a Raster: affine transform, shape, mask, nodata and CRS.
+/// Mirrors pysheds `ViewFinder`; `rows`/`cols` are the 2-D grid shape (MFD rasters carry a
+/// separate `bands` count on `Raster`).
+pub struct ViewFinder {
+    pub affine: Affine
+    pub rows: u64
+    pub cols: u64
+    pub mask: Vec<u8>
+    pub nodata: f64
+    pub crs: Crs
+}
+
+pub fn ViewFinder.default() -> ViewFinder {
+    ViewFinder {
+        affine: Affine.identity(),
+        rows: 1u64,
+        cols: 1u64,
+        mask: [1u8].to_vec(),
+        nodata: 0.0,
+        crs: Crs.epsg_code(4326u32),
+    }
+}
+
+pub fn ViewFinder.new(
+    affine: Affine,
+    rows: u64,
+    cols: u64,
+    mask: Option<Vec<u8>>,
+    nodata: f64,
+    crs: Crs,
+) -> ViewFinder fails { ShedError } {
+    let n = rows * cols
+    if rows == 0u64 || cols == 0u64 { fail ShedError.BadInput("viewfinder shape must be non-empty") }
+    match mask {
+        .Some(m) => {
+            if m.len() != n { fail ShedError.BadInput("mask shape does not match viewfinder shape") }
+            let i: u64 = 0u64
+            while i < m.len() {
+                if m[i] != 0u8 && m[i] != 1u8 { fail ShedError.BadInput("mask must be boolean") }
+                i += 1u64
+            }
+            (ViewFinder { affine, rows, cols, mask: m.clone(), nodata, crs: crs.clone() })
+        },
+        .None => {
+            let ones = Vec.zeroed_u8(n)
+            let i: u64 = 0u64
+            while i < n { ones[i] = 1u8; i += 1u64 }
+            (ViewFinder { affine, rows, cols, mask: ones, nodata, crs: crs.clone() })
+        },
+    }
+}
+
+pub fn ViewFinder.shape(vf: ViewFinder) -> (u64, u64) {
+    (vf.rows, vf.cols)
+}
+
+pub fn ViewFinder.size(vf: ViewFinder) -> u64 {
+    vf.rows * vf.cols
+}
+
+pub fn ViewFinder.bbox(vf: ViewFinder) -> (f64, f64, f64, f64) {
+    let c0 = vf.affine.apply(0.0, 0.0)
+    let c1 = vf.affine.apply(0.0, vf.rows.to_f64())
+    let c2 = vf.affine.apply(vf.cols.to_f64(), vf.rows.to_f64())
+    let c3 = vf.affine.apply(vf.cols.to_f64(), 0.0)
+    let xmin = std.f64.min(std.f64.min(c0.0, c1.0), std.f64.min(c2.0, c3.0))
+    let xmax = std.f64.max(std.f64.max(c0.0, c1.0), std.f64.max(c2.0, c3.0))
+    let ymin = std.f64.min(std.f64.min(c0.1, c1.1), std.f64.min(c2.1, c3.1))
+    let ymax = std.f64.max(std.f64.max(c0.1, c1.1), std.f64.max(c2.1, c3.1))
+    (xmin, ymin, xmax, ymax)
+}
+
+pub fn ViewFinder.extent(vf: ViewFinder) -> (f64, f64, f64, f64) {
+    let b = vf.bbox()
+    (b.0, b.2, b.1, b.3)
+}
+
+pub fn ViewFinder.axes(vf: ViewFinder) -> (Vec<f64>, Vec<f64>) {
+    View.axes(vf.affine, vf.rows, vf.cols)
+}
+
+pub fn ViewFinder.coords(vf: ViewFinder) -> (Vec<f64>, Vec<f64>) {
+    let ax = vf.axes()
+    let ys = ax.0
+    let xs = ax.1
+    let n = vf.rows * vf.cols
+    let out_x = Vec.with_capacity<f64>(n)
+    let out_y = Vec.with_capacity<f64>(n)
+    let r: u64 = 0u64
+    while r < vf.rows {
+        let c: u64 = 0u64
+        while c < vf.cols {
+            out_x.push(xs[c])
+            out_y.push(ys[r])
+            c += 1u64
+        }
+        r += 1u64
+    }
+    (out_x, out_y)
+}
+
+pub fn ViewFinder.dy_dx(vf: ViewFinder) -> (f64, f64) {
+    (-vf.affine.e, vf.affine.a)
+}
+
+pub fn ViewFinder.mask_all(vf: ViewFinder) -> bool {
+    let i: u64 = 0u64
+    while i < vf.mask.len() {
+        if vf.mask[i] == 0u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn ViewFinder.mask_at(vf: ViewFinder, r: u64, c: u64) -> bool {
+    vf.mask[r * vf.cols + c] != 0u8
+}
+
+pub fn ViewFinder.is_congruent_with(vf: ViewFinder, other: ViewFinder) -> bool {
+    vf.affine == other.affine
+        && vf.rows == other.rows
+        && vf.cols == other.cols
+        && vf.crs.equals(other.crs)
+}
+
+pub fn ViewFinder.copy_vf(vf: ViewFinder) -> ViewFinder {
+    vf.clone()
+}
+
+pub fn ViewFinder.view(vf: ViewFinder, raster: Raster, opts: ViewOptions) -> Raster fails { ShedError } {
+    View.view(raster, vf.clone(), .Some(vf.clone()), opts)?
+}
+
+/// Options for `View.view` / `Grid.view` mirroring pysheds keyword defaults.
+pub struct ViewOptions {
+    pub target_view: Option<ViewFinder>
+    pub data_view: Option<ViewFinder>
+    pub interpolation: Interpolation
+    pub apply_input_mask: bool
+    pub apply_output_mask: bool
+    pub inherit_nodata: bool
+    pub affine: Option<Affine>
+    pub shape: Option<(u64, u64)>
+    pub crs: Option<Crs>
+    pub mask: Option<Vec<u8>>
+    pub nodata: Option<f64>
+    pub dtype: Option<Dtype>
+    pub inherit_metadata: bool
+    pub new_metadata: Option<Metadata>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Interpolation {
+    Nearest
+    Linear
+}
+
+pub fn Interpolation.from_name(name: str) -> Interpolation fails { ShedError } {
+    let l = ascii_lower(name)
+    if l == "nearest" { return .Nearest }
+    if l == "linear" { return .Linear }
+    fail ShedError.BadInput("Interpolation method must be one of: `nearest`, `linear`")
+}
+
+pub fn ViewOptions.default() -> ViewOptions {
+    ViewOptions {
+        target_view: .None,
+        data_view: .None,
+        interpolation: .Nearest,
+        apply_input_mask: false,
+        apply_output_mask: true,
+        inherit_nodata: true,
+        affine: .None,
+        shape: .None,
+        crs: .None,
+        mask: .None,
+        nodata: .None,
+        dtype: .None,
+        inherit_metadata: true,
+        new_metadata: .None,
+    }
+}
+
+/// Raster: 2-D grid values (or `bands` 3-D bands for MFD), a ViewFinder, dtype and metadata.
+pub struct Raster {
+    pub data: Vec<f64>
+    pub bands: u64
+    pub vf: ViewFinder
+    pub dtype: Dtype
+    pub metadata: Metadata
+}
+
+pub fn Raster.new(
+    data: Vec<f64>,
+    bands: u64,
+    vf: ViewFinder,
+    dtype: Dtype,
+    metadata: Metadata,
+) -> Raster fails { ShedError } {
+    if bands == 0u64 { fail ShedError.BadInput("raster bands must be >= 1") }
+    if data.len() != bands * vf.rows * vf.cols {
+        fail ShedError.BadInput("raster data length does not match shape")
+    }
+    (Raster { data: data.clone(), bands, vf: vf.clone(), dtype, metadata })
+}
+
+/// Build a single-band Raster from values, shape, affine, nodata and CRS.
+pub fn Raster.from_values(
+    data: Vec<f64>,
+    rows: u64,
+    cols: u64,
+    affine: Affine,
+    nodata: f64,
+    crs: Crs,
+    dtype: Dtype,
+) -> Raster fails { ShedError } {
+    let vf = ViewFinder.new(affine, rows, cols, .None, nodata, crs)?
+    Raster.new(data, 1u64, vf, dtype, Metadata.default())?
+}
+
+pub fn Raster.rows(r: Raster) -> u64 { r.vf.rows }
+pub fn Raster.cols(r: Raster) -> u64 { r.vf.cols }
+pub fn Raster.bands(r: Raster) -> u64 { r.bands }
+pub fn Raster.ndim(r: Raster) -> u64 { if r.bands == 1u64 { 2u64 } else { 3u64 } }
+pub fn Raster.size(r: Raster) -> u64 { r.vf.rows * r.vf.cols }
+pub fn Raster.affine(r: Raster) -> Affine { r.vf.affine }
+pub fn Raster.nodata(r: Raster) -> f64 { r.vf.nodata }
+pub fn Raster.crs(r: Raster) -> Crs { r.vf.crs.clone() }
+pub fn Raster.viewfinder(r: Raster) -> ViewFinder { r.vf.clone() }
+pub fn Raster.bbox(r: Raster) -> (f64, f64, f64, f64) { r.vf.bbox() }
+pub fn Raster.extent(r: Raster) -> (f64, f64, f64, f64) { r.vf.extent() }
+pub fn Raster.coords(r: Raster) -> (Vec<f64>, Vec<f64>) { r.vf.coords() }
+pub fn Raster.axes(r: Raster) -> (Vec<f64>, Vec<f64>) { r.vf.axes() }
+pub fn Raster.dy_dx(r: Raster) -> (f64, f64) {
+    (std.f64.abs(r.vf.affine.e), std.f64.abs(r.vf.affine.a))
+}
+
+/// Shape as a vector: `[rows, cols]` for 2-D rasters, `[bands, rows, cols]` for MFD.
+pub fn Raster.shape(r: Raster) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if r.bands == 1u64 {
+        out.push(r.vf.rows)
+        out.push(r.vf.cols)
+    } else {
+        out.push(r.bands)
+        out.push(r.vf.rows)
+        out.push(r.vf.cols)
+    }
+    out
+}
+
+pub fn Raster.mask(r: Raster) -> Vec<u8> {
+    r.vf.mask.clone()
+}
+
+pub fn Raster.mask_at(r: Raster, row: u64, col: u64) -> bool {
+    r.vf.mask[row * r.vf.cols + col] != 0u8
+}
+
+pub fn Raster.get(r: Raster, band: u64, row: u64, col: u64) -> f64 {
+    r.data[(band * r.vf.rows + row) * r.vf.cols + col]
+}
+
+pub fn Raster.set(mut r: Raster, band: u64, row: u64, col: u64, value: f64) {
+    r.data[(band * r.vf.rows + row) * r.vf.cols + col] = value
+}
+
+pub fn Raster.values(r: Raster) -> Vec<f64> {
+    r.data.clone()
+}
+
+/// A GeoJSON-compatible geometry used by polygonize/rasterize.
+pub struct PolygonGeom {
+    pub exterior: Vec<(f64, f64)>
+    pub holes: Vec<Vec<(f64, f64)>>
+}
+
+pub enum Geometry {
+    Polygon(PolygonGeom)
+    MultiPolygon(Vec<PolygonGeom>)
+}
+
+pub struct ShapeFeature {
+    pub geometry: Geometry
+    pub value: f64
+}
+
+pub struct LineFeature {
+    pub id: u64
+    pub coords: Vec<(f64, f64)>
+}
+
+pub struct FeatureCollection {
+    pub features: Vec<LineFeature>
+}
+
+/// Small numeric helpers shared across modules.
+pub fn near(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+pub fn is_nodata_value(v: f64, nodata: f64) -> bool {
+    if std.f64.is_nan(nodata) { std.f64.is_nan(v) } else { v == nodata }
+}
+
+/// Essential spatial properties (mirrors pysheds `properties` dict).
+pub struct VfProperties {
+    pub affine: Affine
+    pub shape: (u64, u64)
+    pub nodata: f64
+    pub crs: Crs
+    pub mask: Vec<u8>
+}
+
+pub fn ViewFinder.properties(vf: ViewFinder) -> VfProperties {
+    VfProperties {
+        affine: vf.affine,
+        shape: (vf.rows, vf.cols),
+        nodata: vf.nodata,
+        crs: vf.crs.clone(),
+        mask: vf.mask.clone(),
+    }
+}
+
+pub fn Raster.properties(r: Raster) -> VfProperties {
+    r.vf.properties()
+}
+
+/// Slice a Raster window (row/column half-open ranges), adjusting affine and mask.
+pub fn Raster.slice(r: Raster, r0: u64, r1: u64, c0: u64, c1: u64) -> Raster fails { ShedError } {
+    if r0 > r1 || c0 > c1 || r1 > r.vf.rows || c1 > r.vf.cols {
+        fail ShedError.OutOfBounds("slice bounds out of range")
+    }
+    let new_rows = r1 - r0
+    let new_cols = c1 - c0
+    let new_mask: Vec<u8> = Vec.with_capacity<u8>(new_rows * new_cols)
+    let rr: u64 = r0
+    while rr < r1 {
+        let cc: u64 = c0
+        while cc < c1 {
+            new_mask.push(r.vf.mask[rr * r.vf.cols + cc])
+            cc += 1u64
+        }
+        rr += 1u64
+    }
+    let new_affine = Affine {
+        a: r.vf.affine.a,
+        b: r.vf.affine.b,
+        c: r.vf.affine.c + r.vf.affine.a * c0.to_f64() + r.vf.affine.b * r0.to_f64(),
+        d: r.vf.affine.d,
+        e: r.vf.affine.e,
+        f: r.vf.affine.f + r.vf.affine.d * c0.to_f64() + r.vf.affine.e * r0.to_f64(),
+    }
+    let new_vf = ViewFinder {
+        affine: new_affine,
+        rows: new_rows,
+        cols: new_cols,
+        mask: new_mask,
+        nodata: r.vf.nodata,
+        crs: r.vf.crs.clone(),
+    }
+    let new_data: Vec<f64> = Vec.with_capacity<f64>(r.bands * new_rows * new_cols)
+    let band: u64 = 0u64
+    while band < r.bands {
+        let base = band * r.vf.rows * r.vf.cols
+        let rr2: u64 = r0
+        while rr2 < r1 {
+            let cc2: u64 = c0
+            while cc2 < c1 {
+                new_data.push(r.data[base + rr2 * r.vf.cols + cc2])
+                cc2 += 1u64
+            }
+            rr2 += 1u64
+        }
+        band += 1u64
+    }
+    Raster.new(new_data, r.bands, new_vf, r.dtype, r.metadata)?
+}
+
+/// FNV-1a 64 over normalized little-endian f64 bits (NaN canonicalized).
+@overflow(wrap)
+pub fn fnv1a64_raster(r: Raster) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    let i: u64 = 0u64
+    while i < r.data.len() {
+        let v = r.data[i]
+        let bits: u64 = if std.f64.is_nan(v) { 0x7ff8_0000_0000_0000u64 } else { std.f64.to_bits(v) }
+        let k: u64 = 0u64
+        while k < 8u64 {
+            let b = ((bits >> (k * 8u64)) & 255u64).to_u8()
+            h = (h ^ b.to_u64()) * 0x0000_0100_0000_01b3u64
+            k += 1u64
+        }
+        i += 1u64
+    }
+    h
+}
+
+pub fn hex_u64(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let sh = (15u64 - i) * 4u64
+        let nib = ((v >> sh) & 15u64).to_u8()
+        out.push(digits[nib.to_u64()..nib.to_u64() + 1u64].clone())
+        i += 1u64
+    }
+    out
+}

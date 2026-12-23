@@ -1,0 +1,24 @@
+bloodsheds
+Copyright (c) 2026 bloodsheds contributors
+
+This program is free software: you can redistribute it and/or modify it under the
+terms of the GNU General Public License as published by the Free Software Foundation,
+either version 3 of the License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License along with this
+program. If not, see <https://www.gnu.org/licenses/>.
+
+bloodsheds is a pure-Blood port of the active modules of pysheds:
+  pysheds
+  Copyright (c) 2016 Matt Bartos and pysheds contributors
+  Upstream repository: https://github.com/mdbartos/pysheds
+  Upstream commit: 06544cd0570226a2ecfc5942818bf52665d8928d
+  License: GPL-3.0-or-later
+
+The algorithms, parameter defaults, behavioral quirks, test cases and bundled
+fixtures derive from pysheds and retain its GPL-3.0-or-later licensing. See
+THIRD_PARTY_NOTICES.md and fixtures/upstream/LICENSE.pysheds.

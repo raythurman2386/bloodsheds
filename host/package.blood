@@ -1,0 +1,13 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bloodsheds contributors
+// SPDX-FileCopyrightText: Copyright (c) 2016 Matt Bartos and pysheds contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+Package {
+    name: "bloodsheds-cli"
+    version: "0.1.0"
+    src: "."
+    entry: "bloodsheds_cli.main"
+    caps: [.Fs, .Stdio, .Env]
+    test_caps: [.Fs, .Env]
+    deps: [Dep { name: "bloodsheds", source: .Path { path: ".." } }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

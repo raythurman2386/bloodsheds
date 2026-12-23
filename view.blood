@@ -1,0 +1,578 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bloodsheds contributors
+// SPDX-FileCopyrightText: Copyright (c) 2016 Matt Bartos and pysheds contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// `View`: pysheds-compatible affine transforms, nearest-cell lookup, axes/coords,
+/// resampling/reprojection views, masks, clip/trim and snap-to-mask.
+namespace bloodsheds
+
+pub struct SnapResult {
+    pub points: Vec<(f64, f64)>
+    pub dist: Option<Vec<f64>>
+}
+
+/// Apply an affine transform to a scalar point.
+pub fn View.affine_transform(affine: Affine, x: f64, y: f64) -> (f64, f64) {
+    affine.apply(x, y)
+}
+
+/// Apply an affine transform to vectors of x and y coordinates.
+pub fn View.affine_transform_vec(
+    affine: Affine, xs: [f64], ys: [f64],
+) -> (Vec<f64>, Vec<f64>) fails { ShedError } {
+    if xs.len() != ys.len() { fail ShedError.BadInput("If `x` is a sequence, `y` must also be a sequence") }
+    let n = xs.len()
+    let ox = Vec.with_capacity<f64>(n)
+    let oy = Vec.with_capacity<f64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let p = affine.apply(xs[i], ys[i])
+        ox.push(p.0)
+        oy.push(p.1)
+        i += 1u64
+    }
+    (ox, oy)
+}
+
+/// Return `(col, row)` of the cell nearest `(x, y)`. `snap` is "corner" (round ties to even)
+/// or "center" (floor), matching pysheds `View.nearest_cell`.
+pub fn View.nearest_cell(x: f64, y: f64, affine: Affine, snap: str) -> (i64, i64) fails { ShedError } {
+    let inv = affine.inverse()?
+    let p = inv.apply(x, y)
+    if snap == "corner" {
+        let c = std.f64.round_ties_even(p.0).to_i64()
+        let r = std.f64.round_ties_even(p.1).to_i64()
+        return ((c, r))
+    }
+    if snap == "center" {
+        let c = std.f64.floor(p.0).to_i64()
+        let r = std.f64.floor(p.1).to_i64()
+        return ((c, r))
+    }
+    fail ShedError.BadInput("snap must be `corner` or `center`")
+}
+
+/// Row and column coordinates of axes (top-left corners of leftmost/upper cells).
+pub fn View.axes(affine: Affine, rows: u64, cols: u64) -> (Vec<f64>, Vec<f64>) {
+    let x = Vec.with_capacity<f64>(cols)
+    let c: u64 = 0u64
+    while c < cols {
+        let p = affine.apply(c.to_f64(), 0.0)
+        x.push(p.0)
+        c += 1u64
+    }
+    let y = Vec.with_capacity<f64>(rows)
+    let r: u64 = 0u64
+    while r < rows {
+        let p = affine.apply(0.0, r.to_f64())
+        y.push(p.1)
+        r += 1u64
+    }
+    (y, x)
+}
+
+fn cast_data(data: Raster, dtype: Dtype) -> Vec<f64> {
+    if dtype == Dtype.F64 { return data.data.clone() }
+    let out = Vec.with_capacity<f64>(data.data.len())
+    let i: u64 = 0u64
+    while i < data.data.len() {
+        out.push(cast_value(data.data[i], dtype))
+        i += 1u64
+    }
+    out
+}
+
+fn override_target_view(target: ViewFinder, opts: ViewOptions, nodata: Option<f64>) -> ViewFinder fails { ShedError } {
+    let rows = target.rows
+    let cols = target.cols
+    let mask = target.mask.clone()
+    if opts.shape is .Some(sh) {
+        rows = sh.0
+        cols = sh.1
+        if opts.mask is .None {
+            let m: Vec<u8> = Vec.filled(rows * cols, 1u8)
+            mask = m
+        }
+    }
+    if opts.mask is .Some(m) {
+        if m.len() != rows * cols { fail ShedError.BadInput("`mask` must have same dimensions as target view") }
+        mask = m.clone()
+    }
+    let aff = if opts.affine is .Some(a) { a } else { target.affine }
+    let crs = if opts.crs is .Some(c) { c.clone() } else { target.crs.clone() }
+    let nd = if nodata is .Some(v) { v } else { target.nodata }
+    (ViewFinder { affine: aff, rows, cols, mask, nodata: nd, crs })
+}
+
+fn resolve_dtype(data: Raster, target: ViewFinder, opts: ViewOptions) -> Dtype fails { ShedError } {
+    match opts.dtype {
+        .Some(d) => (d),
+        .None => {
+            match opts.interpolation {
+                .Nearest => {
+                    let nd = min_scalar_type(target.nodata)
+                    let d = if nd.rank() >= data.dtype.rank() { nd } else { data.dtype }
+                    if d.is_float() && d.rank() < Dtype.F32.rank() { d = Dtype.F32 }
+                    (d)
+                },
+                .Linear => (Dtype.F64),
+            }
+        },
+    }
+}
+
+fn same_crs_axis_index(inv: Affine, y: [f64], x: [f64], rows: u64, cols: u64) -> (Vec<f64>, Vec<f64>) {
+    let y_ix = Vec.with_capacity<f64>(rows)
+    let i: u64 = 0u64
+    while i < rows {
+        let p = inv.apply(0.0, y[i])
+        y_ix.push(p.1)
+        i += 1u64
+    }
+    let x_ix = Vec.with_capacity<f64>(cols)
+    let j: u64 = 0u64
+    while j < cols {
+        let p = inv.apply(x[j], 0.0)
+        x_ix.push(p.0)
+        j += 1u64
+    }
+    (y_ix, x_ix)
+}
+
+fn fill_axes_nearest(
+    data: Raster, band: u64, rows: u64, cols: u64,
+    y_ix: [f64], x_ix: [f64], nodata: f64,
+) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(rows * cols, nodata)
+    let m = data.vf.rows
+    let n = data.vf.cols
+    let base = band * m * n
+    let i: u64 = 0u64
+    while i < rows {
+        let yr = std.f64.round_ties_even(y_ix[i])
+        let yi = yr.to_i64()
+        let y_ok = yi >= 0i64 && yi < m.to_i64()
+        let j: u64 = 0u64
+        while j < cols {
+            if y_ok {
+                let xr = std.f64.round_ties_even(x_ix[j])
+                let xi = xr.to_i64()
+                if xi >= 0i64 && xi < n.to_i64() {
+                    out[i * cols + j] = data.data[base + yi.to_u64() * n + xi.to_u64()]
+                }
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn fill_axes_linear(
+    data: Raster, band: u64, rows: u64, cols: u64,
+    y_ix: [f64], x_ix: [f64], nodata: f64,
+) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(rows * cols, nodata)
+    let m = data.vf.rows
+    let n = data.vf.cols
+    let base = band * m * n
+    let i: u64 = 0u64
+    while i < rows {
+        let yi_f = y_ix[i]
+        let y_in = yi_f >= 0.0 && yi_f < m.to_f64()
+        let y_floor_f = std.f64.floor(yi_f)
+        let y_floor = y_floor_f.to_i64()
+        let y_ceil = y_floor + 1i64
+        let ty = yi_f - y_floor_f
+        if y_ceil == m.to_i64() { y_ceil = y_floor; ty = 0.0 }
+        let j: u64 = 0u64
+        while j < cols {
+            let xi_f = x_ix[j]
+            if y_in && xi_f >= 0.0 && xi_f < n.to_f64() {
+                let x_floor_f = std.f64.floor(xi_f)
+                let x_floor = x_floor_f.to_i64()
+                let x_ceil = x_floor + 1i64
+                let tx = xi_f - x_floor_f
+                if x_ceil == n.to_i64() { x_ceil = x_floor; tx = 0.0 }
+                let ul = data.data[base + y_floor.to_u64() * n + x_floor.to_u64()]
+                let ur = data.data[base + y_floor.to_u64() * n + x_ceil.to_u64()]
+                let ll = data.data[base + y_ceil.to_u64() * n + x_floor.to_u64()]
+                let lr = data.data[base + y_ceil.to_u64() * n + x_ceil.to_u64()]
+                out[i * cols + j] = ((1.0 - tx) * (1.0 - ty) * ul)
+                    + (tx * (1.0 - ty) * ur)
+                    + ((1.0 - tx) * ty * ll)
+                    + (tx * ty * lr)
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn fill_entries_nearest(
+    data: Raster, band: u64, y_ix: [f64], x_ix: [f64], nodata: f64,
+) -> Vec<f64> {
+    let n = y_ix.len()
+    let out: Vec<f64> = Vec.filled(n, nodata)
+    let m = data.vf.rows
+    let nc = data.vf.cols
+    let base = band * m * nc
+    let i: u64 = 0u64
+    while i < n {
+        let yi = std.f64.round_ties_even(y_ix[i]).to_i64()
+        let xi = std.f64.round_ties_even(x_ix[i]).to_i64()
+        if yi >= 0i64 && yi < m.to_i64() && xi >= 0i64 && xi < nc.to_i64() {
+            out[i] = data.data[base + yi.to_u64() * nc + xi.to_u64()]
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn fill_entries_linear(
+    data: Raster, band: u64, y_ix: [f64], x_ix: [f64], nodata: f64,
+) -> Vec<f64> {
+    let n = y_ix.len()
+    let out: Vec<f64> = Vec.filled(n, nodata)
+    let m = data.vf.rows
+    let nc = data.vf.cols
+    let base = band * m * nc
+    let i: u64 = 0u64
+    while i < n {
+        let yi_f = y_ix[i]
+        let xi_f = x_ix[i]
+        if yi_f >= 0.0 && yi_f < m.to_f64() && xi_f >= 0.0 && xi_f < nc.to_f64() {
+            let y_floor_f = std.f64.floor(yi_f)
+            let y_floor = y_floor_f.to_i64()
+            let y_ceil = y_floor + 1i64
+            let ty = yi_f - y_floor_f
+            if y_ceil == m.to_i64() { y_ceil = y_floor; ty = 0.0 }
+            let x_floor_f = std.f64.floor(xi_f)
+            let x_floor = x_floor_f.to_i64()
+            let x_ceil = x_floor + 1i64
+            let tx = xi_f - x_floor_f
+            if x_ceil == nc.to_i64() { x_ceil = x_floor; tx = 0.0 }
+            let ul = data.data[base + y_floor.to_u64() * nc + x_floor.to_u64()]
+            let ur = data.data[base + y_floor.to_u64() * nc + x_ceil.to_u64()]
+            let ll = data.data[base + y_ceil.to_u64() * nc + x_floor.to_u64()]
+            let lr = data.data[base + y_ceil.to_u64() * nc + x_ceil.to_u64()]
+            out[i] = ((1.0 - tx) * (1.0 - ty) * ul)
+                + (tx * (1.0 - ty) * ur)
+                + ((1.0 - tx) * ty * ll)
+                + (tx * ty * lr)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// `View.view`: return a copy of `data` transformed to `target_view`.
+pub fn View.view(
+    data: Raster,
+    target_view: ViewFinder,
+    data_view: Option<ViewFinder>,
+    opts: ViewOptions,
+) -> Raster fails { ShedError } {
+    let dv = match data_view {
+        .Some(v) => v,
+        .None => match opts.data_view {
+            .Some(v) => v,
+            .None => data.vf.clone(),
+        },
+    }
+    // Resolve nodata: inherit from data_view by default, else target_view unless overridden.
+    let nodata_opt: Option<f64> = opts.nodata
+    if nodata_opt is .None && opts.inherit_nodata {
+        nodata_opt = .Some(dv.nodata)
+    }
+    if nodata_opt is .None {
+        nodata_opt = .Some(target_view.nodata)
+    }
+    let target = override_target_view(target_view, opts, nodata_opt)?
+    let dtype = resolve_dtype(data, target, opts)?
+    // Apply input mask if requested.
+    let work = data.clone()
+    if opts.apply_input_mask && !dv.mask_all() {
+        let arr = work.data.clone()
+        let mn = work.vf.rows * work.vf.cols
+        let b: u64 = 0u64
+        while b < work.bands {
+            let i: u64 = 0u64
+            while i < mn {
+                if dv.mask[i] == 0u8 {
+                    arr[b * mn + i] = cast_value(target.nodata, dtype)
+                }
+                i += 1u64
+            }
+            b += 1u64
+        }
+        work = Raster { data: arr, bands: work.bands, vf: dv.clone(), dtype, metadata: work.metadata }
+    }
+    let rows = target.rows
+    let cols = target.cols
+    let mn = rows * cols
+    let out_len = work.bands * mn
+    let out_data: Vec<f64> = Vec.with_capacity<f64>(out_len)
+    let bi: u64 = 0u64
+    while bi < work.bands {
+        let band_vals: Vec<f64> = if dv.is_congruent_with(target) {
+            let m = work.vf.rows
+            let n = work.vf.cols
+            let base = bi * m * n
+            let vals = Vec.with_capacity<f64>(m * n)
+            let i: u64 = 0u64
+            while i < m * n {
+                vals.push(work.data[base + i])
+                i += 1u64
+            }
+            vals
+        } else if dv.crs.equals(target.crs) {
+            let tax = View.axes(target.affine, rows, cols)
+            let inv = dv.affine.inverse()?
+            let ix = same_crs_axis_index(inv, tax.0.view_of(), tax.1.view_of(), rows, cols)
+            match opts.interpolation {
+                .Nearest => fill_axes_nearest(work, bi, rows, cols, ix.0.view_of(), ix.1.view_of(), target.nodata),
+                .Linear => fill_axes_linear(work, bi, rows, cols, ix.0.view_of(), ix.1.view_of(), target.nodata),
+            }
+        } else {
+            let tc = target.coords()
+            let tx = bloodsheds.projection.transform(target.crs, dv.crs, tc.0.view_of(), tc.1.view_of(), true)?
+            let inv = dv.affine.inverse()?
+            let x_ix = Vec.with_capacity<f64>(tx.0.len())
+            let y_ix = Vec.with_capacity<f64>(tx.0.len())
+            let i: u64 = 0u64
+            while i < tx.0.len() {
+                let p = inv.apply(tx.0[i], tx.1[i])
+                x_ix.push(p.0)
+                y_ix.push(p.1)
+                i += 1u64
+            }
+            match opts.interpolation {
+                .Nearest => fill_entries_nearest(work, bi, y_ix.view_of(), x_ix.view_of(), target.nodata),
+                .Linear => fill_entries_linear(work, bi, y_ix.view_of(), x_ix.view_of(), target.nodata),
+            }
+        }
+        let vals = band_vals
+        // Output mask applies to every band.
+        if opts.apply_output_mask && !target.mask_all() {
+            let nd = cast_value(target.nodata, dtype)
+            let i: u64 = 0u64
+            while i < mn {
+                if target.mask[i] == 0u8 { vals[i] = nd }
+                i += 1u64
+            }
+        }
+        // Cast values to the resolved output dtype.
+        if dtype != Dtype.F64 {
+            let i: u64 = 0u64
+            while i < vals.len() {
+                vals[i] = cast_value(vals[i], dtype)
+                i += 1u64
+            }
+        }
+        for v in vals { out_data.push(v) }
+        bi += 1u64
+    }
+    let metadata = Metadata.default()
+    if opts.inherit_metadata { metadata = work.metadata }
+    if opts.new_metadata is .Some(nm) { metadata = nm }
+    Raster.new(out_data, work.bands, target, dtype, metadata)?
+}
+
+/// Snap query points to the nearest nonzero cell of `mask`. Coordinates returned are the
+/// top-left cell corners transformed by `affine` (pysheds semantics).
+pub fn View.snap_to_mask(
+    mask: Raster,
+    xy: Vec<(f64, f64)>,
+    affine: Affine,
+    return_dist: bool,
+) -> SnapResult fails { ShedError } {
+    let m = mask.vf.rows
+    let n = mask.vf.cols
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    let mn = m * n
+    let i: u64 = 0u64
+    while i < mn {
+        if mask.data[i] != 0.0 {
+            let row = i / n
+            let col = i % n
+            let p = affine.apply(col.to_f64(), row.to_f64())
+            xs.push(p.0)
+            ys.push(p.1)
+        }
+        i += 1u64
+    }
+    if xs.len() == 0u64 { fail ShedError.BadInput("mask contains no nonzero cells") }
+    let pts: Vec<(f64, f64)> = []
+    let dists: Vec<f64> = []
+    for q in xy {
+        let best: u64 = 0u64
+        let dx0 = q.0 - xs[0]
+        let dy0 = q.1 - ys[0]
+        let best_d = dx0 * dx0 + dy0 * dy0
+        let k: u64 = 1u64
+        while k < xs.len() {
+            let dx = q.0 - xs[k]
+            let dy = q.1 - ys[k]
+            let d = dx * dx + dy * dy
+            if d < best_d {
+                best_d = d
+                best = k
+            }
+            k += 1u64
+        }
+        pts.push((xs[best], ys[best]))
+        dists.push(std.f64.sqrt(best_d))
+    }
+    if return_dist {
+        (SnapResult { points: pts, dist: .Some(dists) })
+    } else {
+        (SnapResult { points: pts, dist: .None })
+    }
+}
+
+/// Clip a raster to the smallest area containing all non-null values.
+pub fn View.trim_zeros(data: Raster, pad: (u64, u64, u64, u64)) -> Raster fails { ShedError } {
+    if data.bands != 1u64 { fail ShedError.BadInput("Data must be 2-dimensional") }
+    let mn = data.vf.rows * data.vf.cols
+    let mask: Vec<u8> = Vec.filled(mn, 0u8)
+    let i: u64 = 0u64
+    let nd = data.vf.nodata
+    while i < mn {
+        let keep = if std.f64.is_nan(nd) {
+            !std.f64.is_nan(data.data[i])
+        } else {
+            data.data[i] != nd
+        }
+        if keep { mask[i] = 1u8 }
+        i += 1u64
+    }
+    View.clip_to_mask(data, .Some(mask), pad)?
+}
+
+/// Clip a raster to the bounding box of nonzero cells in `mask`.
+pub fn View.clip_to_mask(
+    data: Raster, mask_opt: Option<Vec<u8>>, pad: (u64, u64, u64, u64),
+) -> Raster fails { ShedError } {
+    if data.bands != 1u64 { fail ShedError.BadInput("Data must be 2-dimensional") }
+    let rows = data.vf.rows
+    let cols = data.vf.cols
+    let mask = match mask_opt {
+        .Some(m) => {
+            if m.len() != rows * cols { fail ShedError.BadInput("Shape of `data` and `mask` must be the same") }
+            m
+        },
+        .None => data.vf.mask.clone(),
+    }
+    let yi_min = rows
+    let yi_max = 0u64
+    let xi_min = cols
+    let xi_max = 0u64
+    let any = false
+    let r: u64 = 0u64
+    while r < rows {
+        let c: u64 = 0u64
+        while c < cols {
+            if mask[r * cols + c] != 0u8 {
+                any = true
+                if r < yi_min { yi_min = r }
+                if r > yi_max { yi_max = r }
+                if c < xi_min { xi_min = c }
+                if c > xi_max { xi_max = c }
+            }
+            c += 1u64
+        }
+        r += 1u64
+    }
+    if !any { fail ShedError.BadInput("mask contains no nonzero cells") }
+    let xul = data.vf.affine.a * (xi_min.to_f64() - pad.0.to_f64())
+        + data.vf.affine.b * (yi_min.to_f64() - pad.3.to_f64()) + data.vf.affine.c
+    let yul = data.vf.affine.d * (xi_min.to_f64() - pad.0.to_f64())
+        + data.vf.affine.e * (yi_min.to_f64() - pad.3.to_f64()) + data.vf.affine.f
+    let new_affine = Affine {
+        a: data.vf.affine.a, b: data.vf.affine.b, c: xul,
+        d: data.vf.affine.d, e: data.vf.affine.e, f: yul,
+    }
+    let crop_rows = yi_max - yi_min + 1u64
+    let crop_cols = xi_max - xi_min + 1u64
+    let new_rows = crop_rows + pad.3 + pad.1
+    let new_cols = crop_cols + pad.0 + pad.2
+    let out_data: Vec<f64> = Vec.filled(new_rows * new_cols, data.vf.nodata)
+    let out_mask: Vec<u8> = Vec.filled(new_rows * new_cols, 0u8)
+    let r2: u64 = 0u64
+    while r2 < crop_rows {
+        let c2: u64 = 0u64
+        while c2 < crop_cols {
+            let src = (yi_min + r2) * cols + (xi_min + c2)
+            let dst = (r2 + pad.3) * new_cols + (c2 + pad.0)
+            out_data[dst] = data.data[src]
+            out_mask[dst] = mask[src]
+            c2 += 1u64
+        }
+        r2 += 1u64
+    }
+    let nvf = ViewFinder {
+        affine: new_affine,
+        rows: new_rows,
+        cols: new_cols,
+        mask: out_mask,
+        nodata: data.vf.nodata,
+        crs: data.vf.crs.clone(),
+    }
+    Raster.new(out_data, 1u64, nvf, data.dtype, data.metadata)?
+}
+
+/// Reproject and resample a Raster into `new_crs`, matching pysheds `Raster.to_crs`.
+pub fn Raster.to_crs(r: Raster, new_crs: Crs, opts: ViewOptions) -> Raster fails { ShedError } {
+    let old_crs = r.vf.crs.clone()
+    let dx = r.vf.affine.a
+    let dy = r.vf.affine.e
+    let m = r.vf.rows
+    let n = r.vf.cols
+    // Boundary: top row, bottom row, left col, right col (cell corner indices).
+    let xi: Vec<f64> = []
+    let yi: Vec<f64> = []
+    let c: u64 = 0u64
+    while c < n { xi.push(c.to_f64()); yi.push(0.0); c += 1u64 }
+    c = 0u64
+    while c < n { xi.push(c.to_f64()); yi.push((m - 1u64).to_f64()); c += 1u64 }
+    let rr: u64 = 0u64
+    while rr < m { xi.push(0.0); yi.push(rr.to_f64()); rr += 1u64 }
+    rr = 0u64
+    while rr < m { xi.push((n - 1u64).to_f64()); yi.push(rr.to_f64()); rr += 1u64 }
+    let ab = View.affine_transform_vec(r.vf.affine, xi.view_of(), yi.view_of())?
+    let xb = ab.0
+    let yb = ab.1
+    let tr = bloodsheds.projection.transform(old_crs, new_crs, xb.view_of(), yb.view_of(), true)?
+    let xp = tr.0
+    let yp = tr.1
+    let xmin = xp[0]
+    let xmax = xp[0]
+    let ymin = yp[0]
+    let ymax = yp[0]
+    let i: u64 = 1u64
+    while i < xp.len() {
+        if xp[i] < xmin { xmin = xp[i] }
+        if xp[i] > xmax { xmax = xp[i] }
+        if yp[i] < ymin { ymin = yp[i] }
+        if yp[i] > ymax { ymax = yp[i] }
+        i += 1u64
+    }
+    let x0_p = if dx > 0.0 { xmin } else { xmax }
+    let y0_p = if dy > 0.0 { ymin } else { ymax }
+    let xn_p = if dx > 0.0 { xmax } else { xmin }
+    let yn_p = if dy > 0.0 { ymax } else { ymin }
+    let a = (xn_p - x0_p) / n.to_f64()
+    let e = (yn_p - y0_p) / m.to_f64()
+    let new_affine = Affine { a, b: 0.0, c: x0_p, d: 0.0, e, f: y0_p }
+    let nvf = ViewFinder {
+        affine: new_affine,
+        rows: m,
+        cols: n,
+        mask: r.vf.mask.clone(),
+        nodata: r.vf.nodata,
+        crs: new_crs.clone(),
+    }
+    View.view(r, nvf, .Some(r.vf.clone()), opts)?
+}

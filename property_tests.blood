@@ -1,0 +1,445 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bloodsheds contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Shrinking property tests for bloodsheds kernels, metadata, dtypes and malformed inputs.
+namespace bloodsheds
+
+priv fn prop_dem(mut t: std.Tape) -> Option<(Raster, Grid)> {
+    let rows = t.uint_span(3u64, 7u64)
+    let cols = t.uint_span(3u64, 7u64)
+    let vals: Vec<f64> = Vec.with_capacity<f64>(rows * cols)
+    let i: u64 = 0u64
+    while i < rows * cols {
+        vals.push((t.uint_span(0u64, 2000u64)).to_f64() / 10.0)
+        i += 1u64
+    }
+    let vf = ViewFinder {
+        affine: Affine { a: 1.0, b: 0.0, c: 10.0, d: 0.0, e: -1.0, f: 20.0 },
+        rows, cols, mask: Vec.filled(rows * cols, 1u8), nodata: -9999.0,
+        crs: Crs.epsg_code(4326u32),
+    }
+    let res: Option<(Raster, Grid)> = try {
+        let r = Raster.new(vals, 1u64, vf, Dtype.F64, Metadata.default())?
+        let g = Grid.from_raster(r.clone())
+        Option.Some((r, g))
+    } catch {
+        _ => Option.None,
+    }
+    res
+}
+
+priv fn prop_flowdir(mut t: std.Tape) -> bool {
+    let made = prop_dem(mut t)
+    match made {
+        .None => false,
+        .Some(pair) => {
+            let r = pair.0; let g = pair.1
+            let o8 = FlowDirOptions.default()
+            let f8: Option<Raster> = try { Option.Some(g.flowdir(r.clone(), o8)?) } catch { _ => Option.None }
+            match f8 {
+                .None => false,
+                .Some(fd) => {
+                    if fd.dtype != Dtype.I64 || fd.rows() != r.rows() || fd.cols() != r.cols() { return false }
+                    if !fd.metadata.has_dirmap { return false }
+                    let k: u64 = 0u64
+                    while k < fd.data.len() {
+                        let v = fd.data[k]
+                        let valid = v == 64.0 || v == 128.0 || v == 1.0 || v == 2.0 || v == 4.0 || v == 8.0 || v == 16.0 || v == 32.0 || v == -1.0 || v == -2.0
+                        if !valid { return false }
+                        k += 1u64
+                    }
+                    let od = FlowDirOptions.default(); od.routing = .Dinf
+                    let fdd: Option<Raster> = try { Option.Some(g.flowdir(r.clone(), od)?) } catch { _ => Option.None }
+                    match fdd {
+                        .None => false,
+                        .Some(fd2) => {
+                            if fd2.dtype != Dtype.F64 { return false }
+                            let j: u64 = 0u64
+                            while j < fd2.data.len() {
+                                let v = fd2.data[j]
+                                if !std.f64.is_nan(v) {
+                                    if v == -1.0 || v == -2.0 {
+                                    } else if v < 0.0 || v > 2.0 * std.f64.PI + 1e-12 { return false }
+                                }
+                                j += 1u64
+                            }
+                            let om = FlowDirOptions.default(); om.routing = .Mfd
+                            let fdm: Option<Raster> = try { Option.Some(g.flowdir(r.clone(), om)?) } catch { _ => Option.None }
+                            match fdm {
+                                .None => false,
+                                .Some(fm) => {
+                                    if fm.bands != 8u64 || fm.dtype != Dtype.F64 { return false }
+                                    if fm.rows() != r.rows() || fm.cols() != r.cols() { return false }
+                                    let mn = r.data.len()
+                                    let cell: u64 = 0u64
+                                    while cell < mn {
+                                        let sum: f64 = 0.0
+                                        let band: u64 = 0u64
+                                        while band < 8u64 {
+                                            let v = fm.data[band * mn + cell]
+                                            if !std.f64.is_nan(v) {
+                                                if v < -1e-12 || v > 1.0 + 1e-9 { return false }
+                                                sum += v
+                                            }
+                                            band += 1u64
+                                        }
+                                        if sum > 1e-9 && !(std.f64.abs(sum - 1.0) <= 1e-9) { return false }
+                                        cell += 1u64
+                                    }
+                                    true
+                                },
+                            }
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn prop_fill(mut t: std.Tape) -> bool {
+    let made = prop_dem(mut t)
+    match made {
+        .None => false,
+        .Some(pair) => {
+            let r = pair.0; let g = pair.1
+            let filled: Option<Raster> = try { Option.Some(g.fill_depressions(r.clone(), .None, ViewOptions.default())?) } catch { _ => Option.None }
+            match filled {
+                .None => false,
+                .Some(f) => {
+                    if f.rows() != r.rows() || f.cols() != r.cols() || f.vf.nodata != r.vf.nodata || f.vf.crs.epsg != r.vf.crs.epsg { return false }
+                    let i: u64 = 0u64
+                    while i < r.data.len() {
+                        if f.data[i] < r.data[i] { return false }
+                        i += 1u64
+                    }
+                    let pits: Option<Raster> = try { Option.Some(g.detect_pits(f.clone(), ViewOptions.default())?) } catch { _ => Option.None }
+                    match pits {
+                        .None => false,
+                        .Some(p) => {
+                            let any = false
+                            let k: u64 = 0u64
+                            while k < p.data.len() { if p.data[k] != 0.0 { any = true }; k += 1u64 }
+                            if any { return false }
+                            let fp: Option<Raster> = try { Option.Some(g.fill_pits(r.clone(), FillPitsOptions.default())?) } catch { _ => Option.None }
+                            match fp {
+                                .None => false,
+                                .Some(f2) => {
+                                    let j: u64 = 0u64
+                                    while j < r.data.len() {
+                                        if f2.data[j] < r.data[j] { return false }
+                                        j += 1u64
+                                    }
+                                    let infl: Option<Raster> = try { Option.Some(g.resolve_flats(r.clone(), ResolveFlatsOptions.default())?) } catch { _ => Option.None }
+                                    match infl {
+                                        .None => false,
+                                        .Some(d2) => {
+                                            if d2.rows() != r.rows() || d2.cols() != r.cols() { return false }
+                                            let fl: Option<Raster> = try { Option.Some(g.detect_flats(d2, ViewOptions.default())?) } catch { _ => Option.None }
+                                            match fl {
+                                                .None => false,
+                                                .Some(flats) => {
+                                                    let m: u64 = 0u64
+                                                    while m < flats.data.len() { if flats.data[m] != 0.0 { return false }; m += 1u64 }
+                                                    true
+                                                },
+                                            }
+                                        },
+                                    }
+                                },
+                            }
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn prop_accum(mut t: std.Tape) -> bool {
+    let made = prop_dem(mut t)
+    match made {
+        .None => false,
+        .Some(pair) => {
+            let r = pair.0; let g = pair.1
+            let fdo = FlowDirOptions.default()
+            let fd: Option<Raster> = try { Option.Some(g.flowdir(r.clone(), fdo)?) } catch { _ => Option.None }
+            match fd {
+                .None => false,
+                .Some(fdir) => {
+                    let ao = AccumulationOptions.default()
+                    let acc: Option<Raster> = try { Option.Some(g.accumulation(fdir.clone(), ao)?) } catch { _ => Option.None }
+                    match acc {
+                        .None => false,
+                        .Some(a) => {
+                            let n = r.data.len().to_f64()
+                            let i: u64 = 0u64
+                            while i < a.data.len() {
+                                if !std.f64.is_finite(a.data[i]) || a.data[i] < 1.0 || a.data[i] > n { return false }
+                                i += 1u64
+                            }
+                            // weights=2 scales accumulation by 2
+                            let wvals: Vec<f64> = Vec.filled(r.data.len(), 2.0)
+                            let w: Option<Raster> = try { Option.Some(Raster.new(wvals, 1u64, fdir.vf.clone(), Dtype.F64, Metadata.default())?) } catch { _ => Option.None }
+                            match w {
+                                .None => false,
+                                .Some(wr) => {
+                                    let aow = AccumulationOptions.default()
+                                    aow.weights = .Some(wr)
+                                    let accw: Option<Raster> = try { Option.Some(g.accumulation(fdir.clone(), aow)?) } catch { _ => Option.None }
+                                    match accw {
+                                        .None => false,
+                                        .Some(aw) => {
+                                            let k: u64 = 0u64
+                                            while k < a.data.len() {
+                                                if !(std.f64.abs(aw.data[k] - 2.0 * a.data[k]) <= 1e-9) { return false }
+                                                k += 1u64
+                                            }
+                                            // efficiency=0 blocks all transfers
+                                            let evals: Vec<f64> = Vec.filled(r.data.len(), 0.0)
+                                            let er: Option<Raster> = try { Option.Some(Raster.new(evals, 1u64, fdir.vf.clone(), Dtype.F64, Metadata.default())?) } catch { _ => Option.None }
+                                            match er {
+                                                .None => false,
+                                                .Some(eff) => {
+                                                    let aoe = AccumulationOptions.default()
+                                                    aoe.efficiency = .Some(eff)
+                                                    let acce: Option<Raster> = try { Option.Some(g.accumulation(fdir.clone(), aoe)?) } catch { _ => Option.None }
+                                                    match acce {
+                                                        .None => false,
+                                                        .Some(ae) => {
+                                                            let m: u64 = 0u64
+                                                            while m < ae.data.len() {
+                                                                if ae.data[m] > 1.000000001 { return false }
+                                                                m += 1u64
+                                                            }
+                                                            // Dinf and MFD accumulation finite and >=1
+                                                            let od = FlowDirOptions.default(); od.routing = .Dinf
+                                                            let fdd: Option<Raster> = try { Option.Some(g.flowdir(r.clone(), od)?) } catch { _ => Option.None }
+                                                            match fdd {
+                                                                .None => false,
+                                                                .Some(fd2) => {
+                                                                    let aod = AccumulationOptions.default(); aod.routing = .Dinf
+                                                                    let ad: Option<Raster> = try { Option.Some(g.accumulation(fd2, aod)?) } catch { _ => Option.None }
+                                                                    match ad {
+                                                                        .None => false,
+                                                                        .Some(adc) => {
+                                                                            let q: u64 = 0u64
+                                                                            while q < adc.data.len() {
+                                                                                if !std.f64.is_finite(adc.data[q]) || adc.data[q] < 0.0 { return false }
+                                                                                q += 1u64
+                                                                            }
+                                                                            true
+                                                                        },
+                                                                    }
+                                                                },
+                                                            }
+                                                        },
+                                                    }
+                                                },
+                                            }
+                                        },
+                                    }
+                                },
+                            }
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn prop_catchment_hand(mut t: std.Tape) -> bool {
+    let made = prop_dem(mut t)
+    match made {
+        .None => false,
+        .Some(pair) => {
+            let r = pair.0; let g = pair.1
+            let inflated: Option<Raster> = try { Option.Some(g.resolve_flats(r.clone(), ResolveFlatsOptions.default())?) } catch { _ => Option.None }
+            match inflated {
+                .None => false,
+                .Some(dem) => {
+                    let fdo = FlowDirOptions.default()
+                    let fd: Option<Raster> = try { Option.Some(g.flowdir(dem.clone(), fdo)?) } catch { _ => Option.None }
+                    match fd {
+                        .None => false,
+                        .Some(fdir) => {
+                            let row = t.uint_span(1u64, r.rows() - 2u64)
+                            let col = t.uint_span(1u64, r.cols() - 2u64)
+                            let co = CatchmentOptions.default(); co.xytype = .Index
+                            let cth: Option<Raster> = try { Option.Some(g.catchment(col.to_f64(), row.to_f64(), fdir.clone(), co)?) } catch { _ => Option.None }
+                            match cth {
+                                .None => false,
+                                .Some(c) => {
+                                    if c.data[row * r.cols() + col] != 1.0 { return false }
+                                    if c.dtype != Dtype.Bool || c.rows() != r.rows() || c.cols() != r.cols() { return false }
+                                    // HAND non-negative on inflated DEM with a channel mask
+                                    let mask_vals: Vec<f64> = Vec.filled(r.data.len(), 0.0)
+                                    let low_idx: u64 = row * r.cols() + col
+                                    mask_vals[low_idx] = 1.0
+                                    let mask: Option<Raster> = try { Option.Some(Raster.new(mask_vals, 1u64, fdir.vf.clone(), Dtype.Bool, Metadata.default())?) } catch { _ => Option.None }
+                                    match mask {
+                                        .None => false,
+                                        .Some(m) => {
+                                            let ho = HandOptions.default()
+                                            let hand: Option<Raster> = try { Option.Some(g.compute_hand(fdir.clone(), dem.clone(), m.clone(), ho)?) } catch { _ => Option.None }
+                                            match hand {
+                                                .None => false,
+                                                .Some(h) => {
+                                                    if h.dtype != Dtype.F64 { return false }
+                                                    let k: u64 = 0u64
+                                                    while k < h.data.len() {
+                                                        if !std.f64.is_nan(h.data[k]) && h.data[k] < -1e-9 { return false }
+                                                        k += 1u64
+                                                    }
+                                                    let hio = HandOptions.default(); hio.return_index = true
+                                                    let hi: Option<Raster> = try { Option.Some(g.compute_hand(fdir, dem, m, hio)?) } catch { _ => Option.None }
+                                                    match hi {
+                                                        .None => false,
+                                                        .Some(hidx) => {
+                                                            if hidx.dtype != Dtype.I64 { return false }
+                                                            let q: u64 = 0u64
+                                                            while q < hidx.data.len() {
+                                                                if hidx.data[q] != -1.0 && (hidx.data[q] < 0.0 || hidx.data[q] >= r.data.len().to_f64()) { return false }
+                                                                q += 1u64
+                                                            }
+                                                            true
+                                                        },
+                                                    }
+                                                },
+                                            }
+                                        },
+                                    }
+                                },
+                            }
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn prop_metadata_dtypes(mut t: std.Tape) -> bool {
+    let made = prop_dem(mut t)
+    match made {
+        .None => false,
+        .Some(pair) => {
+            let r = pair.0; let g = pair.1
+            let fdo = FlowDirOptions.default()
+            let fd: Option<Raster> = try { Option.Some(g.flowdir(r.clone(), fdo)?) } catch { _ => Option.None }
+            match fd {
+                .None => false,
+                .Some(fdir) => {
+                    if fdir.rows() != r.rows() || fdir.cols() != r.cols() { return false }
+                    if fdir.vf.affine != r.vf.affine || fdir.vf.crs.epsg != r.vf.crs.epsg { return false }
+                    if fdir.vf.mask != r.vf.mask { return false }
+                    let ao = AccumulationOptions.default()
+                    let acc: Option<Raster> = try { Option.Some(g.accumulation(fdir.clone(), ao)?) } catch { _ => Option.None }
+                    match acc {
+                        .None => false,
+                        .Some(a) => {
+                            if a.dtype != Dtype.F64 || a.vf.affine != r.vf.affine || a.vf.mask != r.vf.mask { return false }
+                            let cd: Option<Raster> = try { Option.Some(g.cell_distances(fdir.clone(), CellDistancesOptions.default())?) } catch { _ => Option.None }
+                            match cd {
+                                .None => false,
+                                .Some(dist) => {
+                                    if dist.dtype != Dtype.F64 || dist.rows() != r.rows() || dist.cols() != r.cols() { return false }
+                                    let wo = WriteRasterOptions.default()
+                                    wo.blockxsize = 16u64; wo.blockysize = 16u64
+                                    let bytes: Option<Vec<u8>> = try { Option.Some(to_raster_bytes(r.clone(), .None, wo)?) } catch { _ => Option.None }
+                                    match bytes {
+                                        .None => false,
+                                        .Some(b) => {
+                                            let back: Option<Raster> = try { Option.Some(read_raster_bytes(b.view_of(), ReadRasterOptions.default())?) } catch { _ => Option.None }
+                                            match back {
+                                                .None => false,
+                                                .Some(rb) => {
+                                                    if rb.rows() != r.rows() || rb.cols() != r.cols() || rb.dtype != r.dtype { return false }
+                                                    if rb.vf.nodata != r.vf.nodata || rb.vf.crs.epsg != r.vf.crs.epsg { return false }
+                                                    let i: u64 = 0u64
+                                                    while i < r.data.len() {
+                                                        if !(std.f64.abs(rb.data[i] - r.data[i]) <= 1e-12) { return false }
+                                                        i += 1u64
+                                                    }
+                                                    true
+                                                },
+                                            }
+                                        },
+                                    }
+                                },
+                            }
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn prop_malformed(mut t: std.Tape) -> bool {
+    let raw = t.bytes(96u64)
+    let _r1: Option<Raster> = try { Option.Some(read_raster_bytes(raw.view_of(), ReadRasterOptions.default())?) } catch { _ => Option.None }
+    let _h: Option<TiffHeader> = try { Option.Some(tiff_parse_header(raw.view_of())?) } catch { _ => Option.None }
+    let _l: Option<Vec<u8>> = try { Option.Some(lzw_decode(raw.view_of(), 1024u64)?) } catch { _ => Option.None }
+    let text = t.utf8(96u64)
+    let ao = ReadAsciiOptions.default()
+    let _a: Option<Raster> = try { Option.Some(read_ascii_text(text, ao)?) } catch { _ => Option.None }
+    // Crafted malformed ASCII headers must return typed errors, not trap.
+    let bad_headers: [str; 4] = [
+        "ncols x\\nnrows 2\\n",
+        "ncols 2\\nnrows 2\\nxllcorner 0\\nyllcorner 0\\ncellsize 0\\nNODATA_value 0\\n1 2 3 4",
+        "ncols 2\\nnrows 2\\nxllcorner 0\\nyllcorner 0\\ncellsize 1\\nNODATA_value -9999\\n1 2 3",
+        "",
+    ]
+    let bi: u64 = 0u64
+    while bi < 4u64 {
+        let ao2 = ReadAsciiOptions.default()
+        let _b: Option<Raster> = try { Option.Some(read_ascii_text(bad_headers[bi], ao2)?) } catch { _ => Option.None }
+        bi += 1u64
+    }
+    // Truncated TIFF header variants.
+    let tiff_heads: [str; 2] = ["II*\\u{0}", "MM\\u{0}*"]
+    let ti: u64 = 0u64
+    while ti < 2u64 {
+        let b = std.bytes.of_str(tiff_heads[ti])
+        let _x: Option<Raster> = try { Option.Some(read_raster_bytes(b.view_of(), ReadRasterOptions.default())?) } catch { _ => Option.None }
+        ti += 1u64
+    }
+    true
+}
+
+test "flowdir value ranges and markers" {
+    verify.property(name: "bloodsheds_flowdir_ranges", seed: 0x6273_6664_0001u64, trials: 120u64, shrink_replays: 128u64) { mut t =>
+        prop_flowdir(mut t)
+    }
+}
+
+test "fill monotonicity and no pits or flats" {
+    verify.property(name: "bloodsheds_fill_monotonic", seed: 0x6273_6664_0002u64, trials: 100u64, shrink_replays: 128u64) { mut t =>
+        prop_fill(mut t)
+    }
+}
+
+test "accumulation conservation weights and efficiency" {
+    verify.property(name: "bloodsheds_accumulation", seed: 0x6273_6664_0003u64, trials: 100u64, shrink_replays: 128u64) { mut t =>
+        prop_accum(mut t)
+    }
+}
+
+test "catchment inclusion and hand non-negativity" {
+    verify.property(name: "bloodsheds_catchment_hand", seed: 0x6273_6664_0004u64, trials: 100u64, shrink_replays: 128u64) { mut t =>
+        prop_catchment_hand(mut t)
+    }
+}
+
+test "metadata mask nodata dtypes and raster roundtrip" {
+    verify.property(name: "bloodsheds_metadata", seed: 0x6273_6664_0005u64, trials: 80u64, shrink_replays: 128u64) { mut t =>
+        prop_metadata_dtypes(mut t)
+    }
+}
+
+test "malformed inputs never trap" {
+    verify.property(name: "bloodsheds_malformed", seed: 0x6273_6664_0006u64, trials: 160u64, shrink_replays: 128u64) { mut t =>
+        prop_malformed(mut t)
+    }
+}

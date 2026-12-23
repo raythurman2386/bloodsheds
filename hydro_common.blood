@@ -1,0 +1,763 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bloodsheds contributors
+// SPDX-FileCopyrightText: Copyright (c) 2016 Matt Bartos and pysheds contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Shared hydrology option records and low-level kernel helpers ported from
+/// `pysheds/_sgrid.py` and `pysheds/sgrid.py`.
+namespace bloodsheds
+
+@derive(Copy, Eq, Show)
+pub enum Algorithm {
+    Iterative
+    Recursive
+}
+
+@derive(Copy, Eq, Show)
+pub enum XyType {
+    Coordinate
+    Index
+    Label
+}
+
+pub fn parse_algorithm(name: str) -> Algorithm fails { ShedError } {
+    let l = ascii_lower(name)
+    if l == "iterative" { return .Iterative }
+    if l == "recursive" { return .Recursive }
+    fail ShedError.BadInput("Algorithm must be `iterative` or `recursive`.")
+}
+
+pub fn parse_xytype(name: str) -> XyType fails { ShedError } {
+    let l = ascii_lower(name)
+    if l == "coordinate" { return .Coordinate }
+    if l == "index" { return .Index }
+    if l == "label" { return .Label }
+    fail ShedError.BadInput("xytype must be `coordinate`, `index` or `label`")
+}
+
+pub fn parse_snap(name: str) -> str fails { ShedError } {
+    if name == "corner" || name == "center" { return name.clone() }
+    fail ShedError.BadInput("snap must be `corner` or `center`")
+}
+
+pub struct FlowDirOptions {
+    pub routing: Routing
+    pub flats: f64
+    pub pits: f64
+    pub nodata_out: Option<f64>
+    pub dirmap: [i64; 8]
+    pub view: ViewOptions
+}
+
+pub fn FlowDirOptions.default() -> FlowDirOptions {
+    FlowDirOptions {
+        routing: .D8,
+        flats: -1.0,
+        pits: -2.0,
+        nodata_out: .None,
+        dirmap: DEFAULT_DIRMAP,
+        view: ViewOptions.default(),
+    }
+}
+
+pub struct CatchmentOptions {
+    pub pour_value: Option<f64>
+    pub dirmap: [i64; 8]
+    pub nodata_out: f64
+    pub xytype: XyType
+    pub routing: Routing
+    pub snap: str
+    pub algorithm: Algorithm
+    pub view: ViewOptions
+}
+
+pub fn CatchmentOptions.default() -> CatchmentOptions {
+    CatchmentOptions {
+        pour_value: .None,
+        dirmap: DEFAULT_DIRMAP,
+        nodata_out: 0.0,
+        xytype: .Coordinate,
+        routing: .D8,
+        snap: "corner",
+        algorithm: .Iterative,
+        view: ViewOptions.default(),
+    }
+}
+
+pub struct AccumulationOptions {
+    pub weights: Option<Raster>
+    pub dirmap: [i64; 8]
+    pub nodata_out: f64
+    pub efficiency: Option<Raster>
+    pub routing: Routing
+    pub cycle_size: u64
+    pub algorithm: Algorithm
+    pub view: ViewOptions
+}
+
+pub fn AccumulationOptions.default() -> AccumulationOptions {
+    AccumulationOptions {
+        weights: .None,
+        dirmap: DEFAULT_DIRMAP,
+        nodata_out: 0.0,
+        efficiency: .None,
+        routing: .D8,
+        cycle_size: 1u64,
+        algorithm: .Iterative,
+        view: ViewOptions.default(),
+    }
+}
+
+pub struct DistanceToOutletOptions {
+    pub weights: Option<Raster>
+    pub dirmap: [i64; 8]
+    pub nodata_out: f64
+    pub routing: Routing
+    pub method: str
+    pub xytype: XyType
+    pub snap: str
+    pub algorithm: Algorithm
+    pub view: ViewOptions
+}
+
+pub fn DistanceToOutletOptions.default() -> DistanceToOutletOptions {
+    DistanceToOutletOptions {
+        weights: .None,
+        dirmap: DEFAULT_DIRMAP,
+        nodata_out: std.f64.NAN,
+        routing: .D8,
+        method: "shortest",
+        xytype: .Coordinate,
+        snap: "corner",
+        algorithm: .Iterative,
+        view: ViewOptions.default(),
+    }
+}
+
+pub struct DistanceToRidgeOptions {
+    pub weights: Option<Raster>
+    pub dirmap: [i64; 8]
+    pub nodata_out: f64
+    pub routing: Routing
+    pub algorithm: Algorithm
+    pub cycle_size: u64
+    pub view: ViewOptions
+}
+
+pub fn DistanceToRidgeOptions.default() -> DistanceToRidgeOptions {
+    DistanceToRidgeOptions {
+        weights: .None,
+        dirmap: DEFAULT_DIRMAP,
+        nodata_out: std.f64.NAN,
+        routing: .D8,
+        algorithm: .Iterative,
+        cycle_size: 1u64,
+        view: ViewOptions.default(),
+    }
+}
+
+pub struct HandOptions {
+    pub dirmap: [i64; 8]
+    pub nodata_out: Option<f64>
+    pub routing: Routing
+    pub return_index: bool
+    pub algorithm: Algorithm
+    pub view: ViewOptions
+}
+
+pub fn HandOptions.default() -> HandOptions {
+    HandOptions {
+        dirmap: DEFAULT_DIRMAP,
+        nodata_out: .None,
+        routing: .D8,
+        return_index: false,
+        algorithm: .Iterative,
+        view: ViewOptions.default(),
+    }
+}
+
+pub struct StreamOrderOptions {
+    pub dirmap: [i64; 8]
+    pub nodata_out: f64
+    pub routing: Routing
+    pub algorithm: Algorithm
+    pub view: ViewOptions
+}
+
+pub fn StreamOrderOptions.default() -> StreamOrderOptions {
+    StreamOrderOptions {
+        dirmap: DEFAULT_DIRMAP,
+        nodata_out: 0.0,
+        routing: .D8,
+        algorithm: .Iterative,
+        view: ViewOptions.default(),
+    }
+}
+
+pub struct RiverNetworkOptions {
+    pub dirmap: [i64; 8]
+    pub routing: Routing
+    pub algorithm: Algorithm
+    pub view: ViewOptions
+}
+
+pub fn RiverNetworkOptions.default() -> RiverNetworkOptions {
+    RiverNetworkOptions {
+        dirmap: DEFAULT_DIRMAP,
+        routing: .D8,
+        algorithm: .Iterative,
+        view: ViewOptions.default(),
+    }
+}
+
+pub struct ProfilesOptions {
+    pub dirmap: [i64; 8]
+    pub include_endpoint: bool
+    pub routing: Routing
+    pub algorithm: Algorithm
+    pub view: ViewOptions
+}
+
+pub fn ProfilesOptions.default() -> ProfilesOptions {
+    ProfilesOptions {
+        dirmap: DEFAULT_DIRMAP,
+        include_endpoint: true,
+        routing: .D8,
+        algorithm: .Iterative,
+        view: ViewOptions.default(),
+    }
+}
+
+pub struct CellDhOptions {
+    pub dirmap: [i64; 8]
+    pub nodata_out: f64
+    pub routing: Routing
+    pub view: ViewOptions
+}
+
+pub fn CellDhOptions.default() -> CellDhOptions {
+    CellDhOptions { dirmap: DEFAULT_DIRMAP, nodata_out: std.f64.NAN, routing: .D8, view: ViewOptions.default() }
+}
+
+pub struct CellDistancesOptions {
+    pub dirmap: [i64; 8]
+    pub nodata_out: f64
+    pub routing: Routing
+    pub view: ViewOptions
+}
+
+pub fn CellDistancesOptions.default() -> CellDistancesOptions {
+    CellDistancesOptions { dirmap: DEFAULT_DIRMAP, nodata_out: std.f64.NAN, routing: .D8, view: ViewOptions.default() }
+}
+
+pub struct CellSlopesOptions {
+    pub dirmap: [i64; 8]
+    pub nodata_out: f64
+    pub routing: Routing
+    pub view: ViewOptions
+}
+
+pub fn CellSlopesOptions.default() -> CellSlopesOptions {
+    CellSlopesOptions { dirmap: DEFAULT_DIRMAP, nodata_out: std.f64.NAN, routing: .D8, view: ViewOptions.default() }
+}
+
+pub struct FillPitsOptions {
+    pub nodata_out: Option<f64>
+    pub view: ViewOptions
+}
+
+pub fn FillPitsOptions.default() -> FillPitsOptions {
+    FillPitsOptions { nodata_out: .None, view: ViewOptions.default() }
+}
+
+pub struct ResolveFlatsOptions {
+    pub nodata_out: Option<f64>
+    pub eps: f64
+    pub max_iter: u64
+    pub view: ViewOptions
+}
+
+pub fn ResolveFlatsOptions.default() -> ResolveFlatsOptions {
+    ResolveFlatsOptions { nodata_out: .None, eps: 1e-5, max_iter: 1000u64, view: ViewOptions.default() }
+}
+
+// ---- Generic helpers ----
+
+/// Input handler with forced dtype and nodata override (pysheds `_input_handler` + kwargs).
+pub fn grid_input_typed(
+    g: Grid, data: Raster, view_opts: ViewOptions, dtype: Dtype, nodata: f64,
+) -> Raster fails { ShedError } {
+    let vo = view_opts.clone()
+    vo.dtype = .Some(dtype)
+    vo.nodata = .Some(nodata)
+    Grid.input_handler(g, data, vo)?
+}
+
+/// Output handler: copy viewfinder, override nodata/mask when provided.
+pub fn grid_output(
+    data: Vec<f64>, bands: u64, vf: ViewFinder, metadata: Metadata, dtype: Dtype,
+    nodata: Option<f64>, mask: Option<Vec<u8>>,
+) -> Raster fails { ShedError } {
+    let nvf = vf.clone()
+    match nodata {
+        .Some(nd) => { nvf.nodata = nd },
+        .None => {},
+    }
+    match mask {
+        .Some(m) => { nvf.mask = m.clone() },
+        .None => {},
+    }
+    Raster.new(data, bands, nvf, dtype, metadata)?
+}
+
+pub fn get_nodata_cells(r: Raster) -> Vec<u8> {
+    let nd = r.vf.nodata
+    let out: Vec<u8> = Vec.filled(r.data.len(), 0u8)
+    let i: u64 = 0u64
+    while i < r.data.len() {
+        let is_nd = if std.f64.is_nan(nd) { std.f64.is_nan(r.data[i]) } else { r.data[i] == nd }
+        if is_nd { out[i] = 1u8 }
+        i += 1u64
+    }
+    out
+}
+
+pub fn raster_max(r: Raster) -> f64 {
+    let m = r.data[0]
+    let i: u64 = 1u64
+    while i < r.data.len() {
+        if r.data[i] > m { m = r.data[i] }
+        i += 1u64
+    }
+    m
+}
+
+pub fn raster_min(r: Raster) -> f64 {
+    let m = r.data[0]
+    let i: u64 = 1u64
+    while i < r.data.len() {
+        if r.data[i] < m { m = r.data[i] }
+        i += 1u64
+    }
+    m
+}
+
+pub fn dir_index(cell_dir: i64, dirmap: [i64; 8]) -> i64 {
+    if cell_dir == 0i64 { return -1i64 }
+    let k: u64 = 0u64
+    while k < 8u64 {
+        if dirmap[k] == cell_dir { return k.to_i64() }
+        k += 1u64
+    }
+    -1i64
+}
+
+/// Flatten D8 flow directions (integer) into downstream flat indices.
+pub fn flatten_fdir_i64(data: [i64], rows: u64, cols: u64, dirmap: [i64; 8]) -> Vec<i64> {
+    let n = rows * cols;
+    let out: Vec<i64> = Vec.with_capacity<i64>(n)
+    let offsets: [i64; 8] = [
+        -(cols.to_i64()), 1i64 - cols.to_i64(), 1i64, 1i64 + cols.to_i64(),
+        cols.to_i64(), -1i64 + cols.to_i64(), -1i64, -1i64 - cols.to_i64(),
+    ]
+    let k: u64 = 0u64
+    while k < n {
+        let cell_dir = data[k]
+        let di = dir_index(cell_dir, dirmap)
+        let off: i64 = 0i64
+        if di >= 0i64 {
+            let i = di.to_u64()
+            let on_left = (k % cols) == 0u64
+            let on_right = ((k + 1u64) % cols) == 0u64
+            let on_top = k < cols
+            let on_bottom = k > (n - cols - 1u64)
+            if on_left || on_right || on_top || on_bottom {
+                if on_left {
+                    if i == 5u64 || i == 6u64 || i == 7u64 { off = 0i64 } else { off = offsets[i] }
+                }
+                if on_right {
+                    if i == 1u64 || i == 2u64 || i == 3u64 { off = 0i64 } else { off = offsets[i] }
+                }
+                if on_top {
+                    if i == 7u64 || i == 0u64 || i == 1u64 { off = 0i64 } else { off = offsets[i] }
+                }
+                if on_bottom {
+                    if i == 3u64 || i == 4u64 || i == 5u64 { off = 0i64 } else { off = offsets[i] }
+                }
+            } else {
+                off = offsets[i]
+            }
+        }
+        out.push(k.to_i64() + off)
+        k += 1u64
+    }
+    out
+}
+
+/// Flatten D8 flow directions into downstream flat indices with pysheds boundary rules.
+pub fn flatten_fdir(data: [f64], rows: u64, cols: u64, dirmap: [i64; 8]) -> Vec<i64> {
+    let conv: Vec<i64> = Vec.with_capacity<i64>(data.len())
+    let ii: u64 = 0u64
+    while ii < data.len() { conv.push(data[ii].to_i64()); ii += 1u64 }
+    flatten_fdir_i64(conv.view_of(), rows, cols, dirmap)
+}
+
+fn flatten_fdir_f64_old(data: [f64], rows: u64, cols: u64, dirmap: [i64; 8]) -> Vec<i64> {
+    let n = rows * cols;
+    let out: Vec<i64> = Vec.with_capacity<i64>(n)
+    let offsets: [i64; 8] = [
+        -(cols.to_i64()), 1i64 - cols.to_i64(), 1i64, 1i64 + cols.to_i64(),
+        cols.to_i64(), -1i64 + cols.to_i64(), -1i64, -1i64 - cols.to_i64(),
+    ]
+    let k: u64 = 0u64
+    while k < n {
+        let cell_dir = data[k].to_i64()
+        let di = dir_index(cell_dir, dirmap)
+        let off: i64 = 0i64
+        if di >= 0i64 {
+            let i = di.to_u64()
+            let ki = k.to_i64()
+            let on_left = (k % cols) == 0u64
+            let on_right = ((k + 1u64) % cols) == 0u64
+            let on_top = k < cols
+            let on_bottom = k > (n - cols - 1u64)
+            if on_left || on_right || on_top || on_bottom {
+                if on_left {
+                    if i == 5u64 || i == 6u64 || i == 7u64 { off = 0i64 } else { off = offsets[i] }
+                }
+                if on_right {
+                    if i == 1u64 || i == 2u64 || i == 3u64 { off = 0i64 } else { off = offsets[i] }
+                }
+                if on_top {
+                    if i == 7u64 || i == 0u64 || i == 1u64 { off = 0i64 } else { off = offsets[i] }
+                }
+                if on_bottom {
+                    if i == 3u64 || i == 4u64 || i == 5u64 { off = 0i64 } else { off = offsets[i] }
+                }
+            } else {
+                off = offsets[i]
+            }
+            let _ = ki
+        }
+        out.push(k.to_i64() + off)
+        k += 1u64
+    }
+    out
+}
+
+/// Flatten MFD 8-band flow proportions into downstream flat indices (exact upstream rules).
+pub fn flatten_mfd_fdir(r: Raster) -> Vec<i64> {
+    let rows = r.vf.rows
+    let cols = r.vf.cols
+    let n = rows * cols
+    let p = r.bands
+    let out: Vec<i64> = Vec.with_capacity<i64>(p * n)
+    let offsets: [i64; 8] = [
+        -(cols.to_i64()), 1i64 - cols.to_i64(), 1i64, 1i64 + cols.to_i64(),
+        cols.to_i64(), -1i64 + cols.to_i64(), -1i64, -1i64 - cols.to_i64(),
+    ]
+    let left_map: [i64; 8] = [offsets[0], offsets[1], offsets[2], offsets[3], offsets[4], 0i64, 0i64, 0i64]
+    let right_map: [i64; 8] = [offsets[0], 0i64, 0i64, 0i64, offsets[4], offsets[5], offsets[6], offsets[7]]
+    let top_map: [i64; 8] = [0i64, 0i64, offsets[2], offsets[3], offsets[4], offsets[5], offsets[6], 0i64]
+    let bottom_map: [i64; 8] = [offsets[0], offsets[1], offsets[2], 0i64, 0i64, 0i64, offsets[6], offsets[7]]
+    let band: u64 = 0u64
+    while band < p {
+        let k: u64 = 0u64
+        let off_carry: i64 = 0i64
+        while k < n {
+            let cell_value = r.data[band * n + k]
+            if cell_value == 0.0 {
+                off_carry = 0i64
+            } else {
+                let on_left = (k % cols) == 0u64
+                let on_right = ((k + 1u64) % cols) == 0u64
+                let on_top = k < cols
+                let on_bottom = k > (n - cols - 1u64)
+                if on_left || on_right || on_top || on_bottom {
+                    if on_left { off_carry = left_map[band] }
+                    if on_right && off_carry != 0i64 { off_carry = right_map[band] }
+                    if on_top && off_carry != 0i64 { off_carry = top_map[band] }
+                    if on_bottom && off_carry != 0i64 { off_carry = bottom_map[band] }
+                } else {
+                    off_carry = offsets[band]
+                }
+            }
+            out.push(k.to_i64() + off_carry)
+            k += 1u64
+        }
+        band += 1u64
+    }
+    out
+}
+
+/// Split D-infinity angles into two D8 directions and flow proportions.
+pub fn angle_to_d8(
+    angles: Raster, dirmap: [i64; 8], nodata_cells: Vec<u8>,
+) -> (Vec<i64>, Vec<i64>, Vec<f64>, Vec<f64>) {
+    let n = angles.data.len()
+    let f0: Vec<i64> = Vec.filled(n, 0i64)
+    let f1: Vec<i64> = Vec.filled(n, 0i64)
+    let p0: Vec<f64> = Vec.filled(n, 0.0)
+    let p1: Vec<f64> = Vec.filled(n, 0.0)
+    let c0: [i64; 8] = [dirmap[2], dirmap[1], dirmap[0], dirmap[7], dirmap[6], dirmap[5], dirmap[4], dirmap[3]]
+    let c1: [i64; 8] = [dirmap[1], dirmap[0], dirmap[7], dirmap[6], dirmap[5], dirmap[4], dirmap[3], dirmap[2]]
+    let mod_ang = std.f64.PI / 4.0
+    let max_ang = 2.0 * std.f64.PI
+    let i: u64 = 0u64
+    while i < n {
+        let angle = angles.data[i]
+        let nd = nodata_cells[i] != 0u8
+        let zfloor: i64 = 8i64
+        let pp0: f64 = 0.0
+        let pp1: f64 = 0.0
+        let ff0: i64 = 0i64
+        let ff1: i64 = 0i64
+        if std.f64.is_nan(angle) || nd {
+            zfloor = 8i64
+        } else if angle < 0.0 || angle > max_ang {
+            zfloor = 8i64
+        } else {
+            let zmod = angle - std.f64.floor(angle / mod_ang) * mod_ang
+            zfloor = std.f64.floor(angle / mod_ang).to_i64()
+            pp1 = zmod / mod_ang
+            pp0 = 1.0 - pp1
+            if zfloor >= 0i64 && zfloor < 8i64 {
+                ff0 = c0[zfloor.to_u64()]
+                ff1 = c1[zfloor.to_u64()]
+            } else {
+                zfloor = 8i64
+                ff0 = 0i64
+                ff1 = 0i64
+                pp0 = 0.0
+                pp1 = 0.0
+            }
+        }
+        if pp0 == 0.0 {
+            ff0 = ff1
+            pp0 = 0.5
+            pp1 = 0.5
+        } else if pp1 == 0.0 {
+            ff1 = ff0
+            pp0 = 0.5
+            pp1 = 0.5
+        }
+        f0[i] = ff0
+        f1[i] = ff1
+        p0[i] = pp0
+        p1[i] = pp1
+        i += 1u64
+    }
+    (f0, f1, p0, p1)
+}
+
+@derive(Copy)
+struct CycleFrame {
+    node: i64
+    ancestor: i64
+    depth: i64
+    stage: u8
+    left: i64
+    right: i64
+}
+
+/// Remove D-infinity routing cycles in place (exact upstream recursion semantics).
+pub fn dinf_fix_cycles(mut f0: Vec<i64>, mut f1: Vec<i64>, max_cycle_size: u64) -> () {
+    let n = f0.len()
+    let visited: Vec<u8> = Vec.filled(n, 0u8)
+    let maxd = max_cycle_size.to_i64()
+    let stack: Vec<CycleFrame> = []
+    let node: u64 = 0u64
+    while node < n {
+        stack.push(CycleFrame { node: node.to_i64(), ancestor: node.to_i64(), depth: 0i64, stage: 0u8, left: 0i64, right: 0i64 })
+        while stack.len() > 0u64 {
+            let idx = stack.len() - 1u64
+            let fr = stack[idx]
+            if fr.stage == 0u8 {
+                let nu = fr.node.to_u64()
+                if visited[nu] != 0u8 || fr.depth > maxd {
+                    stack.truncate(stack.len() - 1u64)
+                } else {
+                    let left = f0[nu]
+                    let right = f1[nu]
+                    stack[idx].left = left
+                    stack[idx].right = right
+                    if left == fr.ancestor {
+                        f0[nu] = right
+                        stack.truncate(stack.len() - 1u64)
+                    } else {
+                        stack[idx].stage = 1u8
+                        stack.push(CycleFrame { node: left, ancestor: fr.ancestor, depth: fr.depth + 1i64, stage: 0u8, left: 0i64, right: 0i64 })
+                    }
+                }
+            } else if fr.stage == 1u8 {
+                let nu = fr.node.to_u64()
+                if fr.right == fr.ancestor {
+                    f1[nu] = fr.left
+                    stack.truncate(stack.len() - 1u64)
+                } else {
+                    stack[idx].stage = 2u8
+                    stack.push(CycleFrame { node: fr.right, ancestor: fr.ancestor, depth: fr.depth + 1i64, stage: 0u8, left: 0i64, right: 0i64 })
+                }
+            } else {
+                stack.truncate(stack.len() - 1u64)
+            }
+        }
+        visited[node] = 1u8
+        node += 1u64
+    }
+}
+
+pub fn bincount_u8(indices: [i64], minlength: u64) -> Vec<u8> {
+    let counts: Vec<u64> = Vec.filled(minlength, 0u64)
+    let i: u64 = 0u64
+    while i < indices.len() {
+        let idx = indices[i]
+        if idx >= 0i64 && idx.to_u64() < minlength {
+            counts[idx.to_u64()] += 1u64
+        }
+        i += 1u64
+    }
+    let out: Vec<u8> = Vec.filled(minlength, 0u8)
+    let j: u64 = 0u64
+    while j < minlength {
+        out[j] = (counts[j] & 255u64).to_u8()
+        j += 1u64
+    }
+    out
+}
+
+pub fn bincount_pair_u8(a: [i64], b: [i64], minlength: u64) -> Vec<u8> {
+    let counts: Vec<u64> = Vec.filled(minlength, 0u64)
+    let i: u64 = 0u64
+    while i < a.len() {
+        let idx = a[i]
+        if idx >= 0i64 && idx.to_u64() < minlength { counts[idx.to_u64()] += 1u64 }
+        i += 1u64
+    }
+    i = 0u64
+    while i < b.len() {
+        let idx = b[i]
+        if idx >= 0i64 && idx.to_u64() < minlength { counts[idx.to_u64()] += 1u64 }
+        i += 1u64
+    }
+    let out: Vec<u8> = Vec.filled(minlength, 0u8)
+    let j: u64 = 0u64
+    while j < minlength {
+        out[j] = (counts[j] & 255u64).to_u8()
+        j += 1u64
+    }
+    out
+}
+
+/// Min-heap for priority-flood entries ordered by (elevation, insertion order).
+@derive(Copy)
+struct PfItem {
+    elev: f64
+    order: u64
+    row: u64
+    col: u64
+}
+
+fn pf_less(a: PfItem, b: PfItem) -> bool {
+    if a.elev < b.elev { true }
+    else if a.elev > b.elev { false }
+    else { a.order < b.order }
+}
+
+fn pf_heap_push(mut h: Vec<PfItem>, item: PfItem) -> () {
+    h.push(item)
+    let i = h.len() - 1u64
+    while i > 0u64 {
+        let parent = (i - 1u64) / 2u64
+        if pf_less(h[i], h[parent]) {
+            let tmp = h[i]
+            h[i] = h[parent]
+            h[parent] = tmp
+            i = parent
+        } else {
+            i = 0u64
+        }
+    }
+}
+
+fn pf_heap_pop(mut h: Vec<PfItem>) -> PfItem {
+    let top = h[0]
+    let last = h.len() - 1u64
+    h[0] = h[last]
+    h.truncate(last)
+    let n = h.len()
+    let i: u64 = 0u64
+    loop {
+        let left = 2u64 * i + 1u64
+        if left >= n { break }
+        let right = left + 1u64
+        let smallest = left
+        if right < n && pf_less(h[right], h[left]) { smallest = right }
+        if pf_less(h[smallest], h[i]) {
+            let tmp = h[i]
+            h[i] = h[smallest]
+            h[smallest] = tmp
+            i = smallest
+        } else {
+            break
+        }
+    }
+    top
+}
+
+fn pf_heapify(mut h: Vec<PfItem>) -> () {
+    // Build heap by repeated pushes to preserve identical ordering semantics.
+    let n = h.len()
+    let copy: Vec<PfItem> = Vec.with_capacity<PfItem>(n)
+    let i: u64 = 0u64
+    while i < n { copy.push(h[i]); i += 1u64 }
+    h.clear()
+    i = 0u64
+    while i < n { pf_heap_push(mut h, copy[i]); i += 1u64 }
+}
+
+/// Min-heap for D-infinity distance entries ordered by (distance, index).
+fn dist_less(a: (f64, u64), b: (f64, u64)) -> bool {
+    if a.0 < b.0 { true }
+    else if a.0 > b.0 { false }
+    else { a.1 < b.1 }
+}
+
+fn dist_heap_push(mut h: Vec<(f64, u64)>, item: (f64, u64)) -> () {
+    h.push(item)
+    let i = h.len() - 1u64
+    while i > 0u64 {
+        let parent = (i - 1u64) / 2u64
+        if dist_less(h[i], h[parent]) {
+            let tmp = h[i]
+            h[i] = h[parent]
+            h[parent] = tmp
+            i = parent
+        } else {
+            i = 0u64
+        }
+    }
+}
+
+fn dist_heap_pop(mut h: Vec<(f64, u64)>) -> (f64, u64) {
+    let top = h[0]
+    let last = h.len() - 1u64
+    h[0] = h[last]
+    h.truncate(last)
+    let n = h.len()
+    let i: u64 = 0u64
+    loop {
+        let left = 2u64 * i + 1u64
+        if left >= n { break }
+        let right = left + 1u64
+        let smallest = left
+        if right < n && dist_less(h[right], h[left]) { smallest = right }
+        if dist_less(h[smallest], h[i]) {
+            let tmp = h[i]
+            h[i] = h[smallest]
+            h[smallest] = tmp
+            i = smallest
+        } else {
+            break
+        }
+    }
+    top
+}

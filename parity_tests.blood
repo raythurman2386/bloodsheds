@@ -1,0 +1,492 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bloodsheds contributors
+// SPDX-FileCopyrightText: Copyright (c) 2016 Matt Bartos and pysheds contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Offline golden parity tests against `fixtures/golden/parity.json` generated from the
+/// pinned upstream pysheds commit by `tools/parity/generate_oracle.py`.
+namespace bloodsheds
+
+@derive(std.Json)
+struct GoldenCase {
+    name: str
+    kind: str
+    shape: Vec<u64>
+    count: u64
+    hash: str
+    sum: f64
+    min: f64
+    max: f64
+    sample_idx: Vec<u64>
+    sample_vals: Vec<f64>
+    values: Vec<f64>
+    dtype: str
+    crs: str
+    nodata: f64
+    affine: Vec<f64>
+    meta_shape: Vec<u64>
+}
+
+@derive(std.Json)
+struct GoldenFile {
+    upstream_commit: str
+    upstream_repo: str
+    generator: str
+    note: str
+    cases: Vec<GoldenCase>
+}
+
+priv fn near_p(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn near_rel(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol * std.f64.max(1.0, std.f64.abs(b))
+}
+
+@overflow(wrap)
+priv fn fnv_vec(vals: [f64]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    let i: u64 = 0u64
+    while i < vals.len() {
+        let v = vals[i]
+        let bits: u64 = if std.f64.is_nan(v) { 0x7ff8_0000_0000_0000u64 } else { std.f64.to_bits(v) }
+        let k: u64 = 0u64
+        while k < 8u64 {
+            let b = ((bits >> (k * 8u64)) & 255u64).to_u8()
+            h = (h ^ b.to_u64()) * 0x0000_0100_0000_01b3u64
+            k += 1u64
+        }
+        i += 1u64
+    }
+    h
+}
+
+priv fn vec_count_nonzero(vals: [f64]) -> u64 {
+    let c: u64 = 0u64
+    let i: u64 = 0u64
+    while i < vals.len() {
+        if vals[i] != 0.0 { c += 1u64 }
+        i += 1u64
+    }
+    c
+}
+
+priv fn check_values(gf: GoldenFile, name: str, vals: Vec<f64>, exact: bool, tol: f64) -> bool {
+    let found = false
+    let ok = false
+    let i: u64 = 0u64
+    while i < gf.cases.len() {
+        let c = gf.cases[i]
+        if c.name == name {
+            found = true
+            let good = true
+            if c.shape.len() > 0u64 {
+                // flat length check for 1-D summaries; 2-D checked by caller for rasters
+                let expected_len: u64 = 1u64
+                let si: u64 = 0u64
+                while si < c.shape.len() { expected_len *= c.shape[si]; si += 1u64 }
+                if expected_len != vals.len() && c.kind != "meta" { good = false }
+            }
+            if vec_count_nonzero(vals.view_of()) != c.count { good = false }
+            if exact {
+                if hex_u64(fnv_vec(vals.view_of())) != c.hash { good = false }
+            }
+            let finite_sum: f64 = 0.0
+            let finite_min: f64 = std.f64.INFINITY
+            let finite_max: f64 = std.f64.NEG_INFINITY
+            let any_finite = false
+            let k: u64 = 0u64
+            while k < vals.len() {
+                let v = vals[k]
+                if std.f64.is_finite(v) {
+                    any_finite = true
+                    finite_sum += v
+                    if v < finite_min { finite_min = v }
+                    if v > finite_max { finite_max = v }
+                }
+                k += 1u64
+            }
+            if !any_finite { finite_sum = 0.0; finite_min = 0.0; finite_max = 0.0 }
+            if !near_rel(finite_sum, c.sum, if exact { 1e-7 } else { 1e-6 }) { good = false }
+            if !near_rel(finite_min, c.min, if exact { 1e-9 } else { 1e-6 }) { good = false }
+            if !near_rel(finite_max, c.max, if exact { 1e-9 } else { 1e-6 }) { good = false }
+            let s: u64 = 0u64
+            while s < c.sample_idx.len() {
+                let idx = c.sample_idx[s]
+                if idx >= vals.len() { good = false; s = c.sample_idx.len() } else {
+                    let got = vals[idx]
+                    let want = c.sample_vals[s]
+                    if exact {
+                        if got != want { good = false }
+                    } else {
+                        if !near_p(got, want, tol * std.f64.max(1.0, std.f64.abs(want))) { good = false }
+                    }
+                    s += 1u64
+                }
+            }
+            ok = good
+            i = gf.cases.len()
+        } else {
+            i += 1u64
+        }
+    }
+    found && ok
+}
+
+priv fn check_raster(gf: GoldenFile, name: str, r: Raster, exact: bool, tol: f64) -> bool {
+    // Verify shape separately because check_values treats scalar summaries as flat.
+    let shape_ok = false
+    let i: u64 = 0u64
+    while i < gf.cases.len() {
+        let c = gf.cases[i]
+        if c.name == name {
+            let sh = r.shape()
+            if sh.len() == c.shape.len() {
+                let ok = true
+                let j: u64 = 0u64
+                while j < sh.len() {
+                    if sh[j] != c.shape[j] { ok = false }
+                    j += 1u64
+                }
+                shape_ok = ok
+            }
+            i = gf.cases.len()
+        } else {
+            i += 1u64
+        }
+    }
+    if !shape_ok { return false }
+    check_values(gf, name, r.data.clone(), exact, tol)
+}
+
+priv fn check_meta(gf: GoldenFile, name: str, r: Raster) -> bool {
+    let found = false
+    let ok = false
+    let i: u64 = 0u64
+    while i < gf.cases.len() {
+        let c = gf.cases[i]
+        if c.name == name {
+            found = true
+            let good = true
+            if c.dtype != r.dtype.name() { good = false }
+            let crs_label = if r.vf.crs.epsg >= 0i64 { r.vf.crs.srs() } else { "USER_DEFINED" }
+            if c.crs != crs_label { good = false }
+            if std.f64.is_nan(c.nodata) {
+                if !std.f64.is_nan(r.vf.nodata) { good = false }
+            } else if c.nodata != r.vf.nodata { good = false }
+            if c.affine.len() != 6u64 { good = false } else {
+                if c.affine[0] != r.vf.affine.a || c.affine[1] != r.vf.affine.b
+                    || c.affine[2] != r.vf.affine.c || c.affine[3] != r.vf.affine.d
+                    || c.affine[4] != r.vf.affine.e || c.affine[5] != r.vf.affine.f { good = false }
+            }
+            if c.meta_shape.len() != 2u64 || c.meta_shape[0] != r.vf.rows || c.meta_shape[1] != r.vf.cols { good = false }
+            ok = good
+            i = gf.cases.len()
+        } else {
+            i += 1u64
+        }
+    }
+    found && ok
+}
+
+priv fn load_golden() -> GoldenFile needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text("fixtures/golden/parity.json")?
+    std.json.decode<GoldenFile>(text)?
+}
+
+priv fn thresh_p(r: Raster, t: f64) -> Raster fails { ShedError } {
+    let vals: Vec<f64> = Vec.with_capacity<f64>(r.data.len())
+    let i: u64 = 0u64
+    while i < r.data.len() {
+        vals.push(if r.data[i] > t { 1.0 } else { 0.0 })
+        i += 1u64
+    }
+    Raster.new(vals, 1u64, r.vf.clone(), Dtype.Bool, r.metadata)?
+}
+
+test "golden metadata and raster fixtures" {
+    provide { std.sys.Host } {
+        let gf = load_golden()?
+        assert gf.upstream_commit == "06544cd0570226a2ecfc5942818bf52665d8928d"
+        let dem_bytes = std.sys.Fs.read("fixtures/upstream/dem.tif")?
+        let dem = read_raster_bytes(dem_bytes.view_of(), ReadRasterOptions.default())?
+        assert check_meta(gf, "meta_dem", dem)
+        let grid = Grid.from_raster(dem)
+        let text = std.sys.Fs.read_text("fixtures/upstream/dir.asc")?
+        let ao = ReadAsciiOptions.default(); ao.dtype = Dtype.U8; ao.crs = dem.vf.crs.clone()
+        let fdir = read_ascii_text(text, ao)?
+        assert check_meta(gf, "meta_dir", fdir)
+        let roi_bytes = std.sys.Fs.read("fixtures/upstream/roi.tif")?
+        let roi = read_raster_bytes(roi_bytes.view_of(), ReadRasterOptions.default())?
+        assert check_meta(gf, "meta_roi", roi)
+        let cog_bytes = std.sys.Fs.read("fixtures/upstream/cogeo.tiff")?
+        let b: u64 = 1u64
+        while b <= 3u64 {
+            let o = ReadRasterOptions.default(); o.band = b
+            let rb = read_raster_bytes(cog_bytes.view_of(), o)?
+            let mname = if b == 1u64 { "meta_cogeo_band1" } else if b == 2u64 { "meta_cogeo_band2" } else { "meta_cogeo_band3" }
+            assert check_meta(gf, mname, rb.clone())
+            let aname = if b == 1u64 { "cogeo_band1" } else if b == 2u64 { "cogeo_band2" } else { "cogeo_band3" }
+            assert check_raster(gf, aname, rb, true, 0.0)
+            b += 1u64
+        }
+        let _ = grid
+    }
+}
+
+test "golden hydrology arrays" {
+    provide { std.sys.Host } {
+        let gf = load_golden()?
+        let dem_bytes = std.sys.Fs.read("fixtures/upstream/dem.tif")?
+        let dem = read_raster_bytes(dem_bytes.view_of(), ReadRasterOptions.default())?
+        let grid = Grid.from_raster(dem)
+        let text = std.sys.Fs.read_text("fixtures/upstream/dir.asc")?
+        let ao = ReadAsciiOptions.default(); ao.dtype = Dtype.U8; ao.crs = dem.vf.crs.clone()
+        let fdir = read_ascii_text(text, ao)?
+        let x = -97.29416666666677
+        let y = 32.73749999999989
+        let inflated = grid.resolve_flats(dem, ResolveFlatsOptions.default())?
+        assert check_raster(gf, "inflated", inflated.clone(), true, 0.0)
+        let o8 = FlowDirOptions.default()
+        let fdir_d8 = grid.flowdir(inflated.clone(), o8)?
+        assert check_raster(gf, "fdir_d8", fdir_d8.clone(), true, 0.0)
+        let od = FlowDirOptions.default(); od.routing = .Dinf
+        let fdir_dinf = grid.flowdir(inflated.clone(), od)?
+        assert check_raster(gf, "fdir_dinf", fdir_dinf.clone(), false, 1e-9)
+        let om = FlowDirOptions.default(); om.routing = .Mfd
+        let fdir_mfd = grid.flowdir(inflated.clone(), om)?
+        assert check_raster(gf, "fdir_mfd", fdir_mfd.clone(), true, 0.0)
+        assert check_raster(gf, "detect_pits", grid.detect_pits(dem.clone(), ViewOptions.default())?, true, 0.0)
+        assert check_raster(gf, "fill_pits", grid.fill_pits(dem.clone(), FillPitsOptions.default())?, true, 0.0)
+        assert check_raster(gf, "detect_flats", grid.detect_flats(dem.clone(), ViewOptions.default())?, true, 0.0)
+        assert check_raster(gf, "fill_depressions", grid.fill_depressions(dem.clone(), .None, ViewOptions.default())?, true, 0.0)
+        assert check_raster(gf, "detect_depressions", grid.detect_depressions(dem.clone(), ViewOptions.default())?, true, 0.0)
+        let co = CatchmentOptions.default()
+        let catch = grid.catchment(x, y, fdir.clone(), co)?
+        assert check_raster(gf, "catch_d8_ext", catch.clone(), true, 0.0)
+        let ao8 = AccumulationOptions.default()
+        let acc = grid.accumulation(fdir.clone(), ao8)?
+        assert check_raster(gf, "acc_d8_ext", acc.clone(), true, 0.0)
+        let acc_d8 = grid.accumulation(fdir_d8.clone(), ao8)?
+        assert check_raster(gf, "acc_d8", acc_d8.clone(), true, 0.0)
+        let aod = AccumulationOptions.default(); aod.routing = .Dinf
+        let acc_dinf = grid.accumulation(fdir_dinf.clone(), aod)?
+        assert check_raster(gf, "acc_dinf", acc_dinf.clone(), false, 1e-9)
+        let aom = AccumulationOptions.default(); aom.routing = .Mfd
+        let acc_mfd = grid.accumulation(fdir_mfd.clone(), aom)?
+        assert check_raster(gf, "acc_mfd", acc_mfd.clone(), true, 0.0)
+        let aor = AccumulationOptions.default(); aor.algorithm = .Recursive
+        assert check_raster(gf, "acc_d8_recur", grid.accumulation(fdir_d8.clone(), aor)?, true, 0.0)
+        let aodr = AccumulationOptions.default(); aodr.routing = .Dinf; aodr.algorithm = .Recursive
+        assert check_raster(gf, "acc_dinf_recur", grid.accumulation(fdir_dinf.clone(), aodr)?, false, 1e-9)
+        assert check_raster(gf, "catch_d8", grid.catchment(x, y, fdir_d8.clone(), co)?, true, 0.0)
+        let cd = CatchmentOptions.default(); cd.routing = .Dinf
+        assert check_raster(gf, "catch_dinf", grid.catchment(x, y, fdir_dinf.clone(), cd)?, true, 0.0)
+        let cm = CatchmentOptions.default(); cm.routing = .Mfd
+        assert check_raster(gf, "catch_mfd", grid.catchment(x, y, fdir_mfd.clone(), cm)?, true, 0.0)
+        let cdr = CatchmentOptions.default(); cdr.routing = .Dinf; cdr.algorithm = .Recursive
+        assert check_raster(gf, "catch_dinf_recur", grid.catchment(x, y, fdir_dinf.clone(), cdr)?, true, 0.0)
+        assert check_raster(gf, "ridge_d8", grid.distance_to_ridge(fdir.clone(), DistanceToRidgeOptions.default())?, true, 0.0)
+        let drd = DistanceToRidgeOptions.default(); drd.routing = .Dinf
+        assert check_raster(gf, "ridge_dinf", grid.distance_to_ridge(fdir_dinf.clone(), drd)?, true, 0.0)
+        let drm = DistanceToRidgeOptions.default(); drm.routing = .Mfd
+        assert check_raster(gf, "ridge_mfd", grid.distance_to_ridge(fdir_mfd.clone(), drm)?, true, 0.0)
+        let acc100 = thresh_p(acc, 100.0)?
+        let drw = DistanceToRidgeOptions.default(); drw.weights = .Some(acc100.clone())
+        assert check_raster(gf, "ridge_d8_weighted", grid.distance_to_ridge(fdir.clone(), drw)?, true, 0.0)
+        let drwd = DistanceToRidgeOptions.default(); drwd.routing = .Dinf; drwd.weights = .Some(acc100.clone())
+        assert check_raster(gf, "ridge_dinf_weighted", grid.distance_to_ridge(fdir_dinf.clone(), drwd)?, true, 0.0)
+        let drwm = DistanceToRidgeOptions.default(); drwm.routing = .Mfd; drwm.weights = .Some(acc100.clone())
+        assert check_raster(gf, "ridge_mfd_weighted", grid.distance_to_ridge(fdir_mfd.clone(), drwm)?, true, 0.0)
+        let dout = DistanceToOutletOptions.default()
+        assert check_raster(gf, "dist_outlet_d8", grid.distance_to_outlet(x, y, fdir.clone(), dout)?, true, 0.0)
+        let doutd = DistanceToOutletOptions.default(); doutd.routing = .Dinf
+        assert check_raster(gf, "dist_outlet_dinf", grid.distance_to_outlet(x, y, fdir_dinf.clone(), doutd)?, true, 0.0)
+        let doutm = DistanceToOutletOptions.default(); doutm.routing = .Mfd
+        assert check_raster(gf, "dist_outlet_mfd", grid.distance_to_outlet(x, y, fdir_mfd.clone(), doutm)?, true, 0.0)
+        assert check_raster(gf, "hand_d8", grid.compute_hand(fdir.clone(), dem.clone(), acc100.clone(), HandOptions.default())?, true, 0.0)
+        let hio = HandOptions.default(); hio.return_index = true
+        assert check_raster(gf, "hand_idx", grid.compute_hand(fdir.clone(), dem.clone(), acc100.clone(), hio)?, true, 0.0)
+        let hd = HandOptions.default(); hd.routing = .Dinf
+        assert check_raster(gf, "hand_dinf", grid.compute_hand(fdir_dinf.clone(), dem.clone(), acc100.clone(), hd)?, true, 0.0)
+        let hm = HandOptions.default(); hm.routing = .Mfd
+        assert check_raster(gf, "hand_mfd", grid.compute_hand(fdir_mfd.clone(), dem.clone(), acc100.clone(), hm)?, true, 0.0)
+        let hdr = HandOptions.default(); hdr.algorithm = .Recursive
+        assert check_raster(gf, "hand_d8_recur", grid.compute_hand(fdir.clone(), dem.clone(), acc100.clone(), hdr)?, true, 0.0)
+        let hddr = HandOptions.default(); hddr.routing = .Dinf; hddr.algorithm = .Recursive
+        assert check_raster(gf, "hand_dinf_recur", grid.compute_hand(fdir_dinf.clone(), dem.clone(), acc100.clone(), hddr)?, true, 0.0)
+        assert check_raster(gf, "stream_order", grid.stream_order(fdir.clone(), acc100.clone(), StreamOrderOptions.default())?, true, 0.0)
+        let sor = StreamOrderOptions.default(); sor.algorithm = .Recursive
+        assert check_raster(gf, "stream_order_recur", grid.stream_order(fdir.clone(), acc100.clone(), sor)?, true, 0.0)
+        assert check_raster(gf, "cell_dh_d8", grid.cell_dh(dem.clone(), fdir.clone(), CellDhOptions.default())?, true, 0.0)
+        assert check_raster(gf, "cell_dist_d8", grid.cell_distances(fdir.clone(), CellDistancesOptions.default())?, true, 0.0)
+        assert check_raster(gf, "cell_slopes_d8", grid.cell_slopes(dem.clone(), fdir.clone(), CellSlopesOptions.default())?, true, 0.0)
+        let cdho = CellDhOptions.default(); cdho.routing = .Dinf
+        assert check_raster(gf, "cell_dh_dinf", grid.cell_dh(dem.clone(), fdir_dinf.clone(), cdho)?, false, 1e-9)
+        let cdo = CellDistancesOptions.default(); cdo.routing = .Dinf
+        assert check_raster(gf, "cell_dist_dinf", grid.cell_distances(fdir_dinf.clone(), cdo)?, false, 1e-9)
+        let cso = CellSlopesOptions.default(); cso.routing = .Dinf
+        assert check_raster(gf, "cell_slopes_dinf", grid.cell_slopes(dem.clone(), fdir_dinf.clone(), cso)?, false, 1e-9)
+        let cdm = CellDhOptions.default(); cdm.routing = .Mfd
+        assert check_raster(gf, "cell_dh_mfd", grid.cell_dh(dem.clone(), fdir_mfd.clone(), cdm)?, true, 0.0)
+        let cdm2 = CellDistancesOptions.default(); cdm2.routing = .Mfd
+        assert check_raster(gf, "cell_dist_mfd", grid.cell_distances(fdir_mfd.clone(), cdm2)?, true, 0.0)
+        let csm = CellSlopesOptions.default(); csm.routing = .Mfd
+        assert check_raster(gf, "cell_slopes_mfd", grid.cell_slopes(dem.clone(), fdir_mfd.clone(), csm)?, true, 0.0)
+    }
+}
+
+test "golden efficiency snap river profiles to_crs projection" {
+    provide { std.sys.Host } {
+        let gf = load_golden()?
+        let dem_bytes = std.sys.Fs.read("fixtures/upstream/dem.tif")?
+        let dem = read_raster_bytes(dem_bytes.view_of(), ReadRasterOptions.default())?
+        let grid = Grid.from_raster(dem)
+        let text = std.sys.Fs.read_text("fixtures/upstream/dir.asc")?
+        let ao = ReadAsciiOptions.default(); ao.dtype = Dtype.U8; ao.crs = dem.vf.crs.clone()
+        let fdir = read_ascii_text(text, ao)?
+        let x = -97.29416666666677
+        let y = 32.73749999999989
+        let inflated = grid.resolve_flats(dem.clone(), ResolveFlatsOptions.default())?
+        let o8 = FlowDirOptions.default()
+        let fdir_d8 = grid.flowdir(inflated.clone(), o8)?
+        let od = FlowDirOptions.default(); od.routing = .Dinf
+        let fdir_dinf = grid.flowdir(inflated.clone(), od)?
+        let aod = AccumulationOptions.default(); aod.routing = .Dinf
+        let acc_dinf = grid.accumulation(fdir_dinf.clone(), aod)?
+        let ao8 = AccumulationOptions.default()
+        let acc_d8 = grid.accumulation(fdir_d8.clone(), ao8)?
+        // efficiency zero starts
+        let eff_vals: Vec<f64> = Vec.with_capacity<f64>(acc_d8.data.len())
+        let i: u64 = 0u64
+        while i < acc_d8.data.len() {
+            eff_vals.push(if acc_d8.data[i] == 1.0 { 0.0 } else { 1.0 })
+            i += 1u64
+        }
+        let eff = Raster.new(eff_vals, 1u64, acc_d8.vf.clone(), Dtype.F64, Metadata.default())?
+        let aoe = AccumulationOptions.default(); aoe.efficiency = .Some(eff)
+        assert check_raster(gf, "acc_d8_efficiency_zero_starts", grid.accumulation(fdir_d8.clone(), aoe)?, true, 0.0)
+        // efficiency outlets
+        let maxd = max_val_p(acc_dinf.clone())
+        let effd_vals: Vec<f64> = Vec.filled(acc_dinf.data.len(), 1.0)
+        let j: u64 = 0u64
+        while j < acc_dinf.data.len() {
+            if acc_dinf.data[j] == maxd { effd_vals[j] = 0.25 }
+            j += 1u64
+        }
+        let effd = Raster.new(effd_vals, 1u64, acc_dinf.vf.clone(), Dtype.F64, Metadata.default())?
+        let aode = AccumulationOptions.default(); aode.routing = .Dinf; aode.efficiency = .Some(effd)
+        assert check_raster(gf, "acc_dinf_efficiency_outlets", grid.accumulation(fdir_dinf.clone(), aode)?, false, 1e-9)
+        // snap
+        let acc = grid.accumulation(fdir.clone(), AccumulationOptions.default())?
+        let mask1000 = thresh_p(acc.clone(), 1000.0)?
+        let sr = grid.snap_to_mask(mask1000, [(-97.3f64, 32.72f64)].to_vec(), true, ViewOptions.default())?
+        let dist = match sr.dist { .Some(d) => d[0], .None => 0.0 }
+        assert check_values(gf, "snap_to_mask", [sr.points[0].0, sr.points[0].1, dist].to_vec(), false, 1e-12)
+        // river network/profiles
+        let mask20 = thresh_p(acc.clone(), 20.0)?
+        let co = CatchmentOptions.default()
+        let catch = grid.catchment(x, y, fdir.clone(), co)?
+        let g2 = Grid.from_raster(dem.clone())
+        g2.clip_to(catch.clone(), (0u64, 0u64, 0u64, 0u64))?
+        let fc = g2.extract_river_network(catch.clone(), mask20.clone(), RiverNetworkOptions.default())?
+        assert check_values(gf, "rivers_summary", [fc.features.len().to_f64()].to_vec(), true, 0.0)
+        let pr = g2.extract_profiles(catch.clone(), mask20.clone(), ProfilesOptions.default())?
+        assert check_values(gf, "profiles_summary", [pr.profiles.len().to_f64(), pr.connections.len().to_f64()].to_vec(), true, 0.0)
+        assert check_values(gf, "river_first_len", [fc.features[0].coords.len().to_f64()].to_vec(), true, 0.0)
+        // to_crs
+        let new_crs = Crs.epsg_code(3083u32)
+        let dem_p = dem.to_crs(new_crs, ViewOptions.default())?
+        let bb = dem_p.bbox()
+        assert check_values(gf, "dem_to_crs_3083_bbox", [bb.0, bb.1, bb.2, bb.3].to_vec(), false, 1e-3)
+        let first = [dem_p.data[0], dem_p.data[1], dem_p.data[dem_p.data.len() - 1u64]].to_vec()
+        assert check_values(gf, "dem_to_crs_3083_first", first, false, 1e-9)
+        // projection points
+        let wgs = Crs.epsg_code(4326u32)
+        let albers = Crs.epsg_code(3083u32)
+        let utm = Crs.epsg_code(32614u32)
+        let merc = Crs.epsg_code(3857u32)
+        let p1 = projection.transform_point(wgs.clone(), albers.clone(), -97.4, 32.6, true)?
+        let p2 = projection.transform_point(wgs.clone(), utm.clone(), -97.4, 32.6, true)?
+        let p3 = projection.transform_point(wgs.clone(), merc, -97.4, 32.6, true)?
+        let p4 = projection.transform_point(utm, albers, 600000.0, 3600000.0, true)?
+        let pv = [-97.4f64, 32.6, p1.0, p1.1,
+                  -97.4, 32.6, p2.0, p2.1,
+                  -97.4, 32.6, p3.0, p3.1,
+                  600000.0, 3600000.0, p4.0, p4.1].to_vec()
+        assert check_values(gf, "projection_points", pv, false, 1e-4)
+    }
+}
+
+priv fn max_val_p(r: Raster) -> f64 {
+    let m = r.data[0]
+    let i: u64 = 1u64
+    while i < r.data.len() {
+        if r.data[i] > m { m = r.data[i] }
+        i += 1u64
+    }
+    m
+}
+
+test "golden small synthetic arrays" {
+    provide { std.sys.Host } {
+        let gf = load_golden()?
+        let syn_vals: Vec<f64> = [
+            9.0f64, 8.0, 7.0, 6.0, 5.0,
+            9.0, 2.0, 1.0, 5.0, 4.0,
+            8.0, 3.0, 1.0, 6.0, 3.0,
+            7.0, 4.0, 5.0, 7.0, 2.0,
+            6.0, 5.0, 6.0, 7.0, 8.0,
+        ].to_vec()
+        let svf = ViewFinder {
+            affine: Affine { a: 1.0, b: 0.0, c: 10.0, d: 0.0, e: -1.0, f: 15.0 },
+            rows: 5u64, cols: 5u64, mask: Vec.filled(25u64, 1u8), nodata: -9999.0,
+            crs: Crs.epsg_code(4326u32),
+        }
+        let sr = Raster.new(syn_vals, 1u64, svf, Dtype.F64, Metadata.default())?
+        let sg = Grid.from_raster(sr.clone())
+        let s_infl = sg.resolve_flats(sr.clone(), ResolveFlatsOptions.default())?
+        assert check_raster(gf, "small_resolve_flats", s_infl.clone(), true, 0.0)
+        let o8 = FlowDirOptions.default()
+        let s_d8 = sg.flowdir(s_infl.clone(), o8)?
+        assert check_raster(gf, "small_flowdir_d8", s_d8.clone(), true, 0.0)
+        let od = FlowDirOptions.default(); od.routing = .Dinf
+        let s_dinf = sg.flowdir(s_infl.clone(), od)?
+        assert check_raster(gf, "small_flowdir_dinf", s_dinf.clone(), false, 1e-9)
+        let om = FlowDirOptions.default(); om.routing = .Mfd
+        let s_mfd = sg.flowdir(s_infl.clone(), om)?
+        assert check_raster(gf, "small_flowdir_mfd", s_mfd.clone(), true, 0.0)
+        let a8 = AccumulationOptions.default()
+        assert check_raster(gf, "small_accum_d8", sg.accumulation(s_d8.clone(), a8)?, true, 0.0)
+        let ad = AccumulationOptions.default(); ad.routing = .Dinf
+        assert check_raster(gf, "small_accum_dinf", sg.accumulation(s_dinf.clone(), ad)?, false, 1e-9)
+        let am = AccumulationOptions.default(); am.routing = .Mfd
+        assert check_raster(gf, "small_accum_mfd", sg.accumulation(s_mfd.clone(), am)?, true, 0.0)
+        assert check_raster(gf, "small_fill_depressions", sg.fill_depressions(sr.clone(), .None, ViewOptions.default())?, true, 0.0)
+        assert check_raster(gf, "small_fill_pits", sg.fill_pits(sr.clone(), FillPitsOptions.default())?, true, 0.0)
+        assert check_raster(gf, "small_detect_flats", sg.detect_flats(sr.clone(), ViewOptions.default())?, true, 0.0)
+        let co = CatchmentOptions.default()
+        assert check_raster(gf, "small_catch", sg.catchment(12.5, 12.5, s_d8.clone(), co)?, true, 0.0)
+        // nodata rim synthetic
+        let nd_vals: Vec<f64> = [
+            -9999.0f64, -9999.0, -9999.0, -9999.0, -9999.0,
+            -9999.0, 9.0, 8.0, 7.0, -9999.0,
+            -9999.0, 8.0, -9999.0, 6.0, -9999.0,
+            -9999.0, 7.0, 5.0, 6.0, -9999.0,
+            -9999.0, -9999.0, -9999.0, -9999.0, -9999.0,
+        ].to_vec()
+        let ndvf = ViewFinder {
+            affine: Affine { a: 2.0, b: 0.0, c: 100.0, d: 0.0, e: -2.0, f: 200.0 },
+            rows: 5u64, cols: 5u64, mask: Vec.filled(25u64, 1u8), nodata: -9999.0,
+            crs: Crs.epsg_code(4326u32),
+        }
+        let sr2 = Raster.new(nd_vals, 1u64, ndvf, Dtype.F64, Metadata.default())?
+        let sg2 = Grid.from_raster(sr2.clone())
+        let s2_infl = sg2.resolve_flats(sr2.clone(), ResolveFlatsOptions.default())?
+        let s2_d8 = sg2.flowdir(s2_infl, FlowDirOptions.default())?
+        assert check_raster(gf, "small_nodata_flowdir_d8", s2_d8.clone(), true, 0.0)
+        let s2_acc = sg2.accumulation(s2_d8, AccumulationOptions.default())?
+        assert check_raster(gf, "small_nodata_accum_d8", s2_acc, true, 0.0)
+        let s2_fill = sg2.fill_depressions(sr2, .None, ViewOptions.default())?
+        assert check_raster(gf, "small_nodata_fill_depressions", s2_fill, true, 0.0)
+    }
+}

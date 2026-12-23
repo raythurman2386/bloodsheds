@@ -1,0 +1,724 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bloodsheds contributors
+// SPDX-FileCopyrightText: Copyright (c) 2016 Matt Bartos and pysheds contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Flow direction generation, pits, depressions, flats and priority-flood conditioning
+/// ported from `pysheds/_sgrid.py` / `sgrid.py`.
+namespace bloodsheds
+
+fn inner_indices(rows: u64, cols: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if rows < 3u64 || cols < 3u64 { return out }
+    let r: u64 = 1u64
+    while r + 1u64 < rows {
+        let c: u64 = 1u64
+        while c + 1u64 < cols {
+            out.push(r * cols + c)
+            c += 1u64
+        }
+        r += 1u64
+    }
+    out
+}
+
+fn neighbor_offsets(cols: u64) -> [i64; 8] {
+    let c = cols.to_i64()
+    [-c, 1i64 - c, 1i64, 1i64 + c, c, -1i64 + c, -1i64, -1i64 - c]
+}
+
+pub fn Grid.flowdir(g: Grid, dem: Raster, opts: FlowDirOptions) -> Raster fails { ShedError } {
+    let dem_v = grid_input_typed(g, dem, opts.view.clone(), Dtype.F64, dem.vf.nodata)?
+    let nodata_cells = get_nodata_cells(dem_v)
+    let rows = dem_v.vf.rows
+    let cols = dem_v.vf.cols
+    let mn = rows * cols
+    let work = dem_v.data.clone()
+    let mx = raster_max(dem_v)
+    let i: u64 = 0u64
+    while i < mn {
+        if nodata_cells[i] != 0u8 { work[i] = mx + 1.0 }
+        i += 1u64
+    }
+    let dx = std.f64.abs(dem_v.vf.affine.a)
+    let dy = std.f64.abs(dem_v.vf.affine.e)
+    let dd = std.f64.hypot(dx, dy)
+    let row_offsets: [i64; 8] = [-1i64, -1i64, 0i64, 1i64, 1i64, 1i64, 0i64, -1i64]
+    let col_offsets: [i64; 8] = [0i64, 1i64, 1i64, 1i64, 0i64, -1i64, -1i64, -1i64]
+    let distances: [f64; 8] = [dy, dd, dx, dd, dy, dd, dx, dd]
+    let md = dem_v.metadata
+    md.has_dirmap = true
+    md.dirmap = opts.dirmap
+    md.flats = opts.flats
+    md.pits = opts.pits
+    let nodata_out = match opts.nodata_out {
+        .Some(v) => v,
+        .None => match opts.routing {
+            Routing.D8 => 0.0,
+            Routing.Dinf | Routing.Mfd => std.f64.NAN,
+        },
+    }
+    match opts.routing {
+        Routing.D8 => {
+            let fdir: Vec<f64> = Vec.filled(mn, nodata_out)
+            let r: u64 = 0u64
+            while r < rows {
+                let c: u64 = 0u64
+                while c < cols {
+                    let idx = r * cols + c
+                    if nodata_cells[idx] == 0u8 {
+                        let elev = work[idx]
+                        let max_slope = std.f64.NEG_INFINITY
+                        let k: u64 = 0u64
+                        while k < 8u64 {
+                            let nr = r.to_i64() + row_offsets[k]
+                            let nc = c.to_i64() + col_offsets[k]
+                            if nr >= 0i64 && nr < rows.to_i64() && nc >= 0i64 && nc < cols.to_i64() {
+                                let nidx = nr.to_u64() * cols + nc.to_u64()
+                                if nodata_cells[nidx] == 0u8 {
+                                    let slope = (elev - work[nidx]) / distances[k]
+                                    if slope > max_slope {
+                                        fdir[idx] = opts.dirmap[k].to_f64()
+                                        max_slope = slope
+                                    }
+                                }
+                            }
+                            k += 1u64
+                        }
+                        if max_slope == 0.0 {
+                            fdir[idx] = opts.flats
+                        } else if max_slope < 0.0 {
+                            fdir[idx] = opts.pits
+                        }
+                    }
+                    c += 1u64
+                }
+                r += 1u64
+            }
+            grid_output(fdir, 1u64, dem_v.vf.clone(), md, Dtype.I64, .Some(nodata_out), .None)?
+        },
+        Routing.Dinf => {
+            let angle: Vec<f64> = Vec.filled(mn, nodata_out)
+            let e1s: [u64; 8] = [0u64, 2u64, 2u64, 4u64, 4u64, 6u64, 6u64, 0u64]
+            let e2s: [u64; 8] = [1u64, 1u64, 3u64, 3u64, 5u64, 5u64, 7u64, 7u64]
+            let d1s: [u64; 8] = [0u64, 2u64, 2u64, 4u64, 4u64, 6u64, 6u64, 0u64]
+            let d2s: [u64; 8] = [2u64, 0u64, 4u64, 2u64, 6u64, 4u64, 0u64, 6u64]
+            let ac: [f64; 8] = [0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0]
+            let af: [f64; 8] = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0]
+            let roff: [i64; 8] = [0i64, -1i64, -1i64, -1i64, 0i64, 1i64, 1i64, 1i64]
+            let coff: [i64; 8] = [1i64, 1i64, 0i64, -1i64, -1i64, -1i64, 0i64, 1i64]
+            let cell_dists: [f64; 8] = [dx, dd, dy, dd, dx, dd, dy, dd]
+            let r: u64 = 1u64
+            while r + 1u64 < rows {
+                let c: u64 = 1u64
+                while c + 1u64 < cols {
+                    let idx = r * cols + c
+                    let e0 = work[idx]
+                    let s_max = std.f64.NEG_INFINITY
+                    let k_max: u64 = 8u64
+                    let r_max: f64 = 0.0
+                    let k: u64 = 0u64
+                    while k < 8u64 {
+                        let edge1 = e1s[k]
+                        let edge2 = e2s[k]
+                        let r1 = r.to_i64() + roff[edge1]
+                        let c1 = c.to_i64() + coff[edge1]
+                        let r2 = r.to_i64() + roff[edge2]
+                        let c2 = c.to_i64() + coff[edge2]
+                        let e1 = work[r1.to_u64() * cols + c1.to_u64()]
+                        let e2 = work[r2.to_u64() * cols + c2.to_u64()]
+                        let d1 = cell_dists[d1s[k]]
+                        let d2 = cell_dists[d2s[k]]
+                        let s1 = (e0 - e1) / d1
+                        let s2 = (e1 - e2) / d2
+                        let rr = std.f64.atan2(s2, s1)
+                        let ss = std.f64.hypot(s1, s2)
+                        let diag_angle = std.f64.atan2(d2, d1)
+                        let diag_dist = std.f64.hypot(d1, d2)
+                        if rr < 0.0 { rr = 0.0; ss = s1 }
+                        if rr > diag_angle { rr = diag_angle; ss = (e0 - e2) / diag_dist }
+                        if ss > s_max { s_max = ss; k_max = k; r_max = rr }
+                        k += 1u64
+                    }
+                    if s_max < 0.0 {
+                        angle[idx] = opts.pits
+                    } else if s_max == 0.0 {
+                        angle[idx] = opts.flats
+                    } else {
+                        let fa = af[k_max] * r_max + ac[k_max] * std.f64.PI / 2.0
+                        fa = std.f64.rem_euclid(fa, 2.0 * std.f64.PI)
+                        angle[idx] = fa
+                    }
+                    c += 1u64
+                }
+                r += 1u64
+            }
+            grid_output(angle, 1u64, dem_v.vf.clone(), md, Dtype.F64, .Some(nodata_out), .None)?
+        },
+        Routing.Mfd => {
+            let fdir: Vec<f64> = Vec.filled(8u64 * mn, nodata_out)
+            let r: u64 = 0u64
+            while r < rows {
+                let c: u64 = 0u64
+                while c < cols {
+                    let idx = r * cols + c
+                    if nodata_cells[idx] == 0u8 {
+                        let elev = work[idx]
+                        let den: f64 = 0.0
+                        let k: u64 = 0u64
+                        while k < 8u64 {
+                            let nr = r.to_i64() + row_offsets[k]
+                            let nc = c.to_i64() + col_offsets[k]
+                            if nr >= 0i64 && nr < rows.to_i64() && nc >= 0i64 && nc < cols.to_i64() {
+                                let nidx = nr.to_u64() * cols + nc.to_u64()
+                                if nodata_cells[nidx] == 0u8 {
+                                    let num = (elev - work[nidx]) / distances[k]
+                                    if num > 0.0 {
+                                        fdir[k * mn + idx] = num
+                                        den += num
+                                    }
+                                }
+                            }
+                            k += 1u64
+                        }
+                        if den > 0.0 {
+                            let kk: u64 = 0u64
+                            while kk < 8u64 {
+                                fdir[kk * mn + idx] = fdir[kk * mn + idx] / den
+                                kk += 1u64
+                            }
+                        }
+                    }
+                    c += 1u64
+                }
+                r += 1u64
+            }
+            grid_output(fdir, 8u64, dem_v.vf.clone(), md, Dtype.F64, .Some(nodata_out), .None)?
+        },
+    }
+}
+
+fn find_pits_data(data: [f64], rows: u64, cols: u64, inside: [u64]) -> Vec<u8> {
+    let pits: Vec<u8> = Vec.filled(rows * cols, 0u8)
+    let offs = neighbor_offsets(cols)
+    let ii: u64 = 0u64
+    while ii < inside.len() {
+        let k = inside[ii]
+        let is_pit = true
+        let j: u64 = 0u64
+        while j < 8u64 {
+            let neighbor = (k.to_i64() + offs[j]).to_u64()
+            if !(data[k] - data[neighbor] < 0.0) { is_pit = false; j = 8u64 } else { j += 1u64 }
+        }
+        if is_pit { pits[k] = 1u8 }
+        ii += 1u64
+    }
+    pits
+}
+
+pub fn Grid.detect_pits(g: Grid, dem: Raster, view_opts: ViewOptions) -> Raster fails { ShedError } {
+    let dem_v = grid_input_typed(g, dem, view_opts, Dtype.F64, dem.vf.nodata)?
+    let nodata_cells = get_nodata_cells(dem_v)
+    let rows = dem_v.vf.rows
+    let cols = dem_v.vf.cols
+    let work = dem_v.data.clone()
+    let mx = raster_max(dem_v)
+    let i: u64 = 0u64
+    while i < work.len() {
+        if nodata_cells[i] != 0u8 { work[i] = mx + 1.0 }
+        i += 1u64
+    }
+    let inside = inner_indices(rows, cols)
+    let pits = find_pits_data(work.view_of(), rows, cols, inside.view_of())
+    let vals: Vec<f64> = Vec.with_capacity<f64>(pits.len())
+    for p in pits { vals.push(if p != 0u8 { 1.0 } else { 0.0 }) }
+    grid_output(vals, 1u64, dem_v.vf.clone(), dem_v.metadata, Dtype.Bool, .Some(0.0), .None)?
+}
+
+pub fn Grid.fill_pits(g: Grid, dem: Raster, opts: FillPitsOptions) -> Raster fails { ShedError } {
+    let dem_v = grid_input_typed(g, dem, opts.view.clone(), Dtype.F64, dem.vf.nodata)?
+    let nodata_cells = get_nodata_cells(dem_v)
+    let rows = dem_v.vf.rows
+    let cols = dem_v.vf.cols
+    let work = dem_v.data.clone()
+    let mx = raster_max(dem_v)
+    let i: u64 = 0u64
+    while i < work.len() {
+        if nodata_cells[i] != 0u8 { work[i] = mx + 1.0 }
+        i += 1u64
+    }
+    let inside = inner_indices(rows, cols)
+    let pits = find_pits_data(work.view_of(), rows, cols, inside.view_of())
+    let pit_indices: Vec<u64> = []
+    let pi: u64 = 0u64
+    while pi < pits.len() {
+        if pits[pi] != 0u8 { pit_indices.push(pi) }
+        pi += 1u64
+    }
+    let out = work.clone()
+    let offs = neighbor_offsets(cols)
+    let mx_after = work[0]
+    let mn_after = work[0]
+    let wi: u64 = 0u64
+    while wi < work.len() {
+        if work[wi] > mx_after { mx_after = work[wi] }
+        if work[wi] < mn_after { mn_after = work[wi] }
+        wi += 1u64
+    }
+    let max_diff = mx_after - mn_after
+    let pj: u64 = 0u64
+    while pj < pit_indices.len() {
+        let k = pit_indices[pj]
+        let adjustment = max_diff
+        let j: u64 = 0u64
+        while j < 8u64 {
+            let neighbor = (k.to_i64() + offs[j]).to_u64()
+            let diff = work[neighbor] - work[k]
+            if diff < adjustment { adjustment = diff }
+            j += 1u64
+        }
+        out[k] = out[k] + adjustment
+        pj += 1u64
+    }
+    let nodata_out = match opts.nodata_out {
+        .Some(v) => v,
+        .None => dem.vf.nodata,
+    }
+    let i2: u64 = 0u64
+    while i2 < out.len() {
+        if nodata_cells[i2] != 0u8 { out[i2] = nodata_out }
+        i2 += 1u64
+    }
+    grid_output(out, 1u64, dem_v.vf.clone(), dem_v.metadata, Dtype.F64, .None, .None)?
+}
+
+pub fn Grid.detect_depressions(g: Grid, dem: Raster, view_opts: ViewOptions) -> Raster fails { ShedError } {
+    let dem_v = grid_input_typed(g, dem, view_opts, Dtype.F64, dem.vf.nodata)?
+    // Upstream 0.5 fill_depressions mutates the handled copy in place, so the post-fill
+    // comparison is always all-false. Preserve that observable behavior for parity.
+    let vals: Vec<f64> = Vec.filled(dem_v.data.len(), 0.0)
+    grid_output(vals, 1u64, dem_v.vf.clone(), dem_v.metadata, Dtype.Bool, .Some(0.0), .None)?
+}
+
+fn first_valid_left(mask: [u8], row: u64, cols: u64) -> i64 {
+    let c: u64 = 0u64
+    while c < cols {
+        if mask[row * cols + c] == 0u8 { return c.to_i64() }
+        c += 1u64
+    }
+    -1i64
+}
+
+fn first_valid_right(mask: [u8], row: u64, cols: u64) -> i64 {
+    let c: i64 = cols.to_i64() - 1i64
+    while c >= 0i64 {
+        if mask[row * cols + c.to_u64()] == 0u8 { return c }
+        c -= 1i64
+    }
+    -1i64
+}
+
+fn first_valid_top(mask: [u8], col: u64, rows: u64, cols: u64) -> i64 {
+    let r: u64 = 0u64
+    while r < rows {
+        if mask[r * cols + col] == 0u8 { return r.to_i64() }
+        r += 1u64
+    }
+    -1i64
+}
+
+fn first_valid_bottom(mask: [u8], col: u64, rows: u64, cols: u64) -> i64 {
+    let r: i64 = rows.to_i64() - 1i64
+    while r >= 0i64 {
+        if mask[r.to_u64() * cols + col] == 0u8 { return r }
+        r -= 1i64
+    }
+    -1i64
+}
+
+fn priority_flood_data(data_in: Vec<f64>, dem_mask: Vec<u8>, rows: u64, cols: u64) -> Vec<f64> {
+    let data = data_in.clone()
+    let closed: Vec<u8> = dem_mask.clone()
+    let heap: Vec<PfItem> = []
+    let pits: Vec<PfItem> = []
+    let pits_pos: u64 = 0u64
+    let order: u64 = 0u64
+    // Left edge: rows 0..rows-2
+    let r: u64 = 0u64
+    while r + 1u64 < rows {
+        let c = first_valid_left(dem_mask, r, cols)
+        if c >= 0i64 {
+            let cu = c.to_u64()
+            let idx = r * cols + cu
+            heap.push(PfItem { elev: data[idx], order, row: r, col: cu })
+            order += 1u64
+            closed[idx] = 1u8
+        }
+        r += 1u64
+    }
+    // Bottom edge: cols 0..cols-2
+    let c: u64 = 0u64
+    while c + 1u64 < cols {
+        let rr = first_valid_bottom(dem_mask, c, rows, cols)
+        if rr >= 0i64 {
+            let ru = rr.to_u64()
+            let idx = ru * cols + c
+            heap.push(PfItem { elev: data[idx], order, row: ru, col: c })
+            order += 1u64
+            closed[idx] = 1u8
+        }
+        c += 1u64
+    }
+    // Right edge: rows rows-1 down to 1
+    let ri: i64 = rows.to_i64() - 1i64
+    while ri >= 1i64 {
+        let ru = ri.to_u64()
+        let cc = first_valid_right(dem_mask, ru, cols)
+        if cc >= 0i64 {
+            let cu = cc.to_u64()
+            let idx = ru * cols + cu
+            heap.push(PfItem { elev: data[idx], order, row: ru, col: cu })
+            order += 1u64
+            closed[idx] = 1u8
+        }
+        ri -= 1i64
+    }
+    // Top edge: cols cols-1 down to 1
+    let ci: i64 = cols.to_i64() - 1i64
+    while ci >= 1i64 {
+        let cu = ci.to_u64()
+        let rr = first_valid_top(dem_mask, cu, rows, cols)
+        if rr >= 0i64 {
+            let ru = rr.to_u64()
+            let idx = ru * cols + cu
+            heap.push(PfItem { elev: data[idx], order, row: ru, col: cu })
+            order += 1u64
+            closed[idx] = 1u8
+        }
+        ci -= 1i64
+    }
+    pf_heapify(mut heap)
+    let ro: [i64; 8] = [-1i64, -1i64, 0i64, 1i64, 1i64, 1i64, 0i64, -1i64]
+    let co: [i64; 8] = [0i64, 1i64, 1i64, 1i64, 0i64, -1i64, -1i64, -1i64]
+    while heap.len() > 0u64 || pits_pos < pits.len() {
+        let item: PfItem = if pits_pos < pits.len() {
+            let it = pits[pits_pos]
+            pits_pos += 1u64
+            it
+        } else {
+            pf_heap_pop(mut heap)
+        }
+        let elv = item.elev
+        let ii = item.row
+        let jj = item.col
+        let nn: u64 = 0u64
+        while nn < 8u64 {
+            let nr = ii.to_i64() + ro[nn]
+            let nc = jj.to_i64() + co[nn]
+            if nr >= 0i64 && nr < rows.to_i64() && nc >= 0i64 && nc < cols.to_i64() {
+                let ru = nr.to_u64()
+                let cu = nc.to_u64()
+                let idx = ru * cols + cu
+                if dem_mask[idx] == 0u8 && closed[idx] == 0u8 {
+                    if data[idx] <= elv {
+                        data[idx] = elv
+                        pits.push(PfItem { elev: elv, order, row: ru, col: cu })
+                        order += 1u64
+                    } else {
+                        pf_heap_push(mut heap, PfItem { elev: data[idx], order, row: ru, col: cu })
+                        order += 1u64
+                    }
+                    closed[idx] = 1u8
+                }
+            }
+            nn += 1u64
+        }
+        if pits_pos == pits.len() && pits.len() > 1024u64 {
+            pits.clear()
+            pits_pos = 0u64
+        }
+    }
+    data
+}
+
+pub fn Grid.fill_depressions(
+    g: Grid, dem: Raster, nodata_out: Option<f64>, view_opts: ViewOptions,
+) -> Raster fails { ShedError } {
+    let _ = nodata_out;
+    let _ = view_opts;
+    let dem_mask = get_nodata_cells(dem)
+    let rows = dem.vf.rows
+    let cols = dem.vf.cols
+    let filled = priority_flood_data(dem.data.clone(), dem_mask, rows, cols)
+    grid_output(filled, 1u64, dem.vf.clone(), dem.metadata, dem.dtype, .None, .None)?
+}
+
+pub fn Grid.detect_flats(g: Grid, dem: Raster, view_opts: ViewOptions) -> Raster fails { ShedError } {
+    let dem_v = grid_input_typed(g, dem, view_opts, Dtype.F64, dem.vf.nodata)?
+    let nodata_cells = get_nodata_cells(dem_v)
+    let rows = dem_v.vf.rows
+    let cols = dem_v.vf.cols
+    let work = dem_v.data.clone()
+    let mx = raster_max(dem_v)
+    let i: u64 = 0u64
+    while i < work.len() {
+        if nodata_cells[i] != 0u8 { work[i] = mx + 1.0 }
+        i += 1u64
+    }
+    let inside = inner_indices(rows, cols)
+    let cand = candidates(work.view_of(), rows, cols, inside.view_of())
+    let flats = cand.0
+    let vals: Vec<f64> = Vec.with_capacity<f64>(flats.len())
+    for f in flats { vals.push(if f != 0u8 { 1.0 } else { 0.0 }) }
+    grid_output(vals, 1u64, dem_v.vf.clone(), dem_v.metadata, Dtype.Bool, .Some(0.0), .None)?
+}
+
+fn candidates(dem: [f64], rows: u64, cols: u64, inside: [u64]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let n = rows * cols
+    let fdirs_defined: Vec<u8> = Vec.filled(n, 0u8)
+    let flats: Vec<u8> = Vec.filled(n, 0u8)
+    let higher: Vec<u8> = Vec.filled(n, 0u8)
+    let offs = neighbor_offsets(cols)
+    let ii: u64 = 0u64
+    while ii < inside.len() {
+        let k = inside[ii]
+        let fdir_defined = false
+        let is_pit = true
+        let higher_cell = false
+        let j: u64 = 0u64
+        while j < 8u64 {
+            let neighbor = (k.to_i64() + offs[j]).to_u64()
+            let diff = dem[k] - dem[neighbor]
+            if diff > 0.0 { fdir_defined = true }
+            if !(diff < 0.0) { is_pit = false }
+            if diff < 0.0 { higher_cell = true }
+            j += 1u64
+        }
+        let is_flat = !fdir_defined && !is_pit
+        if fdir_defined { fdirs_defined[k] = 1u8 }
+        if is_flat { flats[k] = 1u8 }
+        if higher_cell { higher[k] = 1u8 }
+        ii += 1u64
+    }
+    // Border cells have flow direction defined.
+    let c: u64 = 0u64
+    while c < cols {
+        fdirs_defined[c] = 1u8
+        fdirs_defined[(rows - 1u64) * cols + c] = 1u8
+        c += 1u64
+    }
+    let r: u64 = 0u64
+    while r < rows {
+        fdirs_defined[r * cols] = 1u8
+        fdirs_defined[r * cols + cols - 1u64] = 1u8
+        r += 1u64
+    }
+    (flats, fdirs_defined, higher)
+}
+
+fn label_flats_8(flats: [u8], rows: u64, cols: u64) -> (Vec<i64>, u64) {
+    let n = rows * cols
+    let labels: Vec<i64> = Vec.filled(n, 0i64)
+    let stack: Vec<u64> = []
+    let num: u64 = 0u64
+    let r: u64 = 0u64
+    while r < rows {
+        let c: u64 = 0u64
+        while c < cols {
+            let idx = r * cols + c
+            if flats[idx] != 0u8 && labels[idx] == 0i64 {
+                num += 1u64
+                labels[idx] = num.to_i64()
+                stack.push(idx)
+                while stack.len() > 0u64 {
+                    let k = stack[stack.len() - 1u64]
+                    stack.truncate(stack.len() - 1u64)
+                    let kr = k / cols
+                    let kc = k % cols
+                    let j: u64 = 0u64
+                    while j < 8u64 {
+                        let dr: i64 = if j == 0u64 || j == 1u64 || j == 7u64 { -1i64 } else if j == 3u64 || j == 4u64 || j == 5u64 { 1i64 } else { 0i64 };
+                        let dc: i64 = if j == 1u64 || j == 2u64 || j == 3u64 { 1i64 } else if j == 5u64 || j == 6u64 || j == 7u64 { -1i64 } else { 0i64 };
+                        let rr = kr.to_i64() + dr
+                        let cc = kc.to_i64() + dc
+                        if rr >= 0i64 && rr < rows.to_i64() && cc >= 0i64 && cc < cols.to_i64() {
+                            let nb = rr.to_u64() * cols + cc.to_u64()
+                            if flats[nb] != 0u8 && labels[nb] == 0i64 {
+                                labels[nb] = num.to_i64()
+                                stack.push(nb)
+                            }
+                        }
+                        j += 1u64
+                    }
+                }
+            }
+            c += 1u64
+        }
+        r += 1u64
+    }
+    (labels, num)
+}
+
+fn grad_from_higher(
+    hec: [i64], flats: [u8], labels: [i64], numlabels: u64, rows: u64, cols: u64, max_iter: u64,
+) -> Vec<u16> {
+    let n = rows * cols
+    let z: Vec<u16> = Vec.filled(n, 0u16)
+    let offs = neighbor_offsets(cols)
+    let cur: Vec<u64> = []
+    let next: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < n {
+        if hec[i] != 0i64 { z[i] = 1u16; cur.push(i) }
+        i += 1u64
+    }
+    let it: u64 = 2u64
+    while it <= max_iter {
+        if cur.len() == 0u64 { break }
+        while cur.len() > 0u64 {
+            let k = cur[cur.len() - 1u64]
+            cur.truncate(cur.len() - 1u64)
+            let j: u64 = 0u64
+            while j < 8u64 {
+                let neighbor = (k.to_i64() + offs[j]).to_u64()
+                if flats[neighbor] != 0u8 && z[neighbor] == 0u16 {
+                    z[neighbor] = it.to_u16()
+                    next.push(neighbor)
+                }
+                j += 1u64
+            }
+        }
+        while next.len() > 0u64 {
+            let nc = next[next.len() - 1u64]
+            next.truncate(next.len() - 1u64)
+            cur.push(nc)
+        }
+        it += 1u64
+    }
+    let max_incs: Vec<i64> = Vec.filled(numlabels + 1u64, 0i64)
+    let k: u64 = 0u64
+    while k < n {
+        let label = labels[k]
+        if label >= 0i64 && label.to_u64() <= numlabels {
+            let inc = z[k].to_i64()
+            if inc > max_incs[label.to_u64()] { max_incs[label.to_u64()] = inc }
+        }
+        k += 1u64
+    }
+    let k2: u64 = 0u64
+    while k2 < n {
+        if z[k2] != 0u16 {
+            let label = labels[k2]
+            let inv = max_incs[label.to_u64()] - z[k2].to_i64()
+            z[k2] = inv.to_u16()
+        }
+        k2 += 1u64
+    }
+    z
+}
+
+fn grad_towards_lower(
+    lec: [i64], flats: [u8], dem: [f64], rows: u64, cols: u64, max_iter: u64,
+) -> Vec<u16> {
+    let size = rows * cols
+    let z: Vec<u16> = Vec.filled(size, 0u16)
+    let offs = neighbor_offsets(cols)
+    let cur: Vec<u64> = []
+    let next: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < size {
+        if lec[i] != 0i64 { z[i] = 1u16; cur.push(i) }
+        i += 1u64
+    }
+    let it: u64 = 2u64
+    while it <= max_iter {
+        if cur.len() == 0u64 { break }
+        while cur.len() > 0u64 {
+            let k = cur[cur.len() - 1u64]
+            cur.truncate(cur.len() - 1u64)
+            let kr = k / cols
+            let kc = k % cols
+            let on_left = kc == 0u64
+            let on_right = kc + 1u64 == cols
+            let on_top = kr == 0u64
+            let on_bottom = kr + 1u64 == rows
+            let j: u64 = 0u64
+            while j < 8u64 {
+                let skip = false
+                if on_left && (j == 5u64 || j == 6u64 || j == 7u64) { skip = true }
+                if on_right && (j == 1u64 || j == 2u64 || j == 3u64) { skip = true }
+                if on_top && (j == 0u64 || j == 1u64 || j == 7u64) { skip = true }
+                if on_bottom && (j == 3u64 || j == 4u64 || j == 5u64) { skip = true }
+                if !skip {
+                    let nidx = (k.to_i64() + offs[j]).to_u64()
+                    if flats[nidx] != 0u8 && z[nidx] == 0u16 && dem[nidx] == dem[k] {
+                        z[nidx] = it.to_u16()
+                        next.push(nidx)
+                    }
+                }
+                j += 1u64
+            }
+        }
+        while next.len() > 0u64 {
+            let nc = next[next.len() - 1u64]
+            next.truncate(next.len() - 1u64)
+            cur.push(nc)
+        }
+        it += 1u64
+    }
+    z
+}
+
+pub fn Grid.resolve_flats(g: Grid, dem: Raster, opts: ResolveFlatsOptions) -> Raster fails { ShedError } {
+    let vo = opts.view.clone()
+    vo.dtype = .Some(Dtype.F64)
+    let dem_v = Grid.input_handler(g, dem, vo)?
+    let rows = dem_v.vf.rows
+    let cols = dem_v.vf.cols
+    let n = rows * cols
+    let inside = inner_indices(rows, cols)
+    let cand = candidates(dem_v.data.view_of(), rows, cols, inside.view_of())
+    let flats = cand.0
+    let fdirs_defined = cand.1
+    let higher = cand.2
+    let lab = label_flats_8(flats.view_of(), rows, cols)
+    let labels = lab.0
+    let numlabels = lab.1
+    let offs = neighbor_offsets(cols)
+    let hec: Vec<i64> = Vec.filled(n, 0i64)
+    let lec: Vec<i64> = Vec.filled(n, 0i64)
+    let ii: u64 = 0u64
+    while ii < inside.len() {
+        let k = inside[ii]
+        if fdirs_defined[k] == 0u8 && higher[k] != 0u8 {
+            hec[k] = labels[k]
+        }
+        ii += 1u64
+    }
+    ii = 0u64
+    while ii < inside.len() {
+        let k = inside[ii]
+        if fdirs_defined[k] == 0u8 {
+            let j: u64 = 0u64
+            while j < 8u64 {
+                let neighbor = (k.to_i64() + offs[j]).to_u64()
+                let diff = dem_v.data[k] - dem_v.data[neighbor]
+                let is_same = diff == 0.0
+                let neighbor_dir_def = fdirs_defined[neighbor] != 0u8
+                if is_same && neighbor_dir_def {
+                    lec[neighbor] = labels[k]
+                }
+                j += 1u64
+            }
+        }
+        ii += 1u64
+    }
+    let gh = grad_from_higher(hec.view_of(), flats.view_of(), labels.view_of(), numlabels, rows, cols, opts.max_iter)
+    let gl = grad_towards_lower(lec.view_of(), flats.view_of(), dem_v.data.view_of(), rows, cols, opts.max_iter)
+    let vals: Vec<f64> = Vec.with_capacity<f64>(n)
+    let k: u64 = 0u64
+    while k < n {
+        let grad = 2u64 * gl[k].to_u64() + gh[k].to_u64()
+        vals.push(dem_v.data[k] + opts.eps * grad.to_f64())
+        k += 1u64
+    }
+    grid_output(vals, 1u64, dem_v.vf.clone(), dem_v.metadata, Dtype.F64, .None, .None)?
+}

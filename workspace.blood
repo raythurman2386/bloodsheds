@@ -1,0 +1,8 @@
+Workspace {
+    members: [
+        ".",
+        "host",
+        "wasm",
+        "examples",
+    ]
+}

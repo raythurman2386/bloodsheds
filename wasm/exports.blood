@@ -1,0 +1,407 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bloodsheds contributors
+// SPDX-FileCopyrightText: Copyright (c) 2016 Matt Bartos and pysheds contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Thin C-ABI / WebAssembly adapter over pure `bloodsheds`.
+///
+/// Only this subpackage declares `ffi` for its `@export` symbols; the core stays `caps: []`
+/// and FFI-free. All exports take input raster bytes (classic GeoTIFF/COG, single band for
+/// inputs) and write output bytes into caller-owned buffers, returning the byte count or a
+/// negative status:
+///   -1 invalid/unparseable input, -2 output buffer too small, -3 invalid option,
+///   -4 unsupported CRS/routing/multi-band request, -5 computation failed.
+namespace bloodsheds_wasm
+
+const STATUS_BAD_INPUT: i32 = -1i32
+const STATUS_TOO_SMALL: i32 = -2i32
+const STATUS_BAD_OPTIONS: i32 = -3i32
+const STATUS_UNSUPPORTED: i32 = -4i32
+const STATUS_FAILED: i32 = -5i32
+
+priv fn write_bytes(data: [u8], mut out: [u8]) -> i32 {
+    if data.len() > 2_000_000_000u64 { return STATUS_FAILED }
+    if data.len() > out.len() { return STATUS_TOO_SMALL }
+    let i: u64 = 0u64
+    while i < data.len() {
+        out[i] = data[i]
+        i += 1u64
+    }
+    data.len().to_i32()
+}
+
+priv fn write_str(s: str, mut out: [u8]) -> i32 {
+    if s.len() > 2_000_000_000u64 { return STATUS_FAILED }
+    if s.len() > out.len() { return STATUS_TOO_SMALL }
+    let i: u64 = 0u64
+    while i < s.len() {
+        out[i] = s.byte(i)
+        i += 1u64
+    }
+    s.len().to_i32()
+}
+
+priv fn decode_raster(bytes: [u8]) -> Option<bloodsheds.Raster> {
+    let opts = bloodsheds.ReadRasterOptions.default()
+    let r: Option<bloodsheds.Raster> = try {
+        Option.Some(bloodsheds.read_raster_bytes(bytes, opts)?)
+    } catch {
+        _ => Option.None,
+    }
+    r
+}
+
+priv fn encode_raster(r: bloodsheds.Raster) -> Option<Vec<u8>> {
+    let opts = bloodsheds.WriteRasterOptions.default()
+    let bytes: Option<Vec<u8>> = try {
+        Option.Some(bloodsheds.to_raster_bytes(r, .None, opts)?)
+    } catch {
+        _ => Option.None,
+    }
+    bytes
+}
+
+priv fn emit_raster(r: bloodsheds.Raster, mut out: [u8]) -> i32 {
+    match encode_raster(r) {
+        .Some(bytes) => write_bytes(bytes.view_of(), mut out),
+        .None => STATUS_FAILED,
+    }
+}
+
+priv fn routing_code(code: u32) -> Option<bloodsheds.Routing> {
+    if code == 0u32 { return .Some(.D8) }
+    if code == 1u32 { return .Some(.Dinf) }
+    if code == 2u32 { return .Some(.Mfd) }
+    .None
+}
+
+priv fn alg_code(code: u32) -> Option<bloodsheds.Algorithm> {
+    if code == 0u32 { return .Some(.Iterative) }
+    if code == 1u32 { return .Some(.Recursive) }
+    .None
+}
+
+priv fn xy_code(code: u32) -> Option<bloodsheds.XyType> {
+    if code == 0u32 { return .Some(.Coordinate) }
+    if code == 1u32 { return .Some(.Index) }
+    if code == 2u32 { return .Some(.Label) }
+    .None
+}
+
+@export("bs_abi_version")
+pub fn bs_abi_version() -> u32 {
+    1u32
+}
+
+@export("bs_info_json")
+pub fn bs_info_json(input: [u8], mut out: [u8]) -> i32 {
+    match decode_raster(input) {
+        .Some(r) => write_str(bloodsheds.raster_info_json(r), mut out),
+        .None => STATUS_BAD_INPUT,
+    }
+}
+
+@export("bs_flowdir")
+pub fn bs_flowdir(input: [u8], routing: u32, mut out: [u8]) -> i32 {
+    let rt = match routing_code(routing) {
+        .Some(v) => v,
+        .None => return STATUS_BAD_OPTIONS,
+    }
+    let r = match decode_raster(input) {
+        .Some(v) => v,
+        .None => return STATUS_BAD_INPUT,
+    }
+    let g = bloodsheds.Grid.from_raster(r.clone())
+    let o = bloodsheds.FlowDirOptions.default()
+    o.routing = rt
+    let res: Option<bloodsheds.Raster> = try {
+        Option.Some(g.flowdir(r, o)?)
+    } catch {
+        _ => Option.None,
+    }
+    match res {
+        .Some(v) => emit_raster(v, mut out),
+        .None => STATUS_FAILED,
+    }
+}
+
+@export("bs_fill_depressions")
+pub fn bs_fill_depressions(input: [u8], mut out: [u8]) -> i32 {
+    let r = match decode_raster(input) {
+        .Some(v) => v,
+        .None => return STATUS_BAD_INPUT,
+    }
+    let g = bloodsheds.Grid.from_raster(r.clone())
+    let res: Option<bloodsheds.Raster> = try {
+        Option.Some(g.fill_depressions(r, .None, bloodsheds.ViewOptions.default())?)
+    } catch {
+        _ => Option.None,
+    }
+    match res {
+        .Some(v) => emit_raster(v, mut out),
+        .None => STATUS_FAILED,
+    }
+}
+
+@export("bs_fill_pits")
+pub fn bs_fill_pits(input: [u8], mut out: [u8]) -> i32 {
+    let r = match decode_raster(input) {
+        .Some(v) => v,
+        .None => return STATUS_BAD_INPUT,
+    }
+    let g = bloodsheds.Grid.from_raster(r.clone())
+    let res: Option<bloodsheds.Raster> = try {
+        Option.Some(g.fill_pits(r, bloodsheds.FillPitsOptions.default())?)
+    } catch {
+        _ => Option.None,
+    }
+    match res {
+        .Some(v) => emit_raster(v, mut out),
+        .None => STATUS_FAILED,
+    }
+}
+
+@export("bs_resolve_flats")
+pub fn bs_resolve_flats(input: [u8], eps: f64, max_iter: u32, mut out: [u8]) -> i32 {
+    if eps <= 0.0 || max_iter == 0u32 { return STATUS_BAD_OPTIONS }
+    let r = match decode_raster(input) {
+        .Some(v) => v,
+        .None => return STATUS_BAD_INPUT,
+    }
+    let g = bloodsheds.Grid.from_raster(r.clone())
+    let o = bloodsheds.ResolveFlatsOptions.default()
+    o.eps = eps
+    o.max_iter = max_iter.to_u64()
+    let res: Option<bloodsheds.Raster> = try {
+        Option.Some(g.resolve_flats(r, o)?)
+    } catch {
+        _ => Option.None,
+    }
+    match res {
+        .Some(v) => emit_raster(v, mut out),
+        .None => STATUS_FAILED,
+    }
+}
+
+@export("bs_accumulation")
+pub fn bs_accumulation(input: [u8], routing: u32, algorithm: u32, cycle_size: u32, mut out: [u8]) -> i32 {
+    let rt = match routing_code(routing) {
+        .Some(v) => v,
+        .None => return STATUS_BAD_OPTIONS,
+    }
+    if rt == .Mfd { return STATUS_UNSUPPORTED }
+    let alg = match alg_code(algorithm) {
+        .Some(v) => v,
+        .None => return STATUS_BAD_OPTIONS,
+    }
+    let r = match decode_raster(input) {
+        .Some(v) => v,
+        .None => return STATUS_BAD_INPUT,
+    }
+    let g = bloodsheds.Grid.from_raster(r.clone())
+    let o = bloodsheds.AccumulationOptions.default()
+    o.routing = rt
+    o.algorithm = alg
+    o.cycle_size = if cycle_size == 0u32 { 1u64 } else { cycle_size.to_u64() }
+    let res: Option<bloodsheds.Raster> = try {
+        Option.Some(g.accumulation(r, o)?)
+    } catch {
+        _ => Option.None,
+    }
+    match res {
+        .Some(v) => emit_raster(v, mut out),
+        .None => STATUS_FAILED,
+    }
+}
+
+@export("bs_catchment")
+pub fn bs_catchment(
+    input: [u8], x: f64, y: f64, routing: u32, xytype: u32, algorithm: u32, mut out: [u8],
+) -> i32 {
+    let rt = match routing_code(routing) {
+        .Some(v) => v,
+        .None => return STATUS_BAD_OPTIONS,
+    }
+    if rt == .Mfd { return STATUS_UNSUPPORTED }
+    let xy = match xy_code(xytype) {
+        .Some(v) => v,
+        .None => return STATUS_BAD_OPTIONS,
+    }
+    let alg = match alg_code(algorithm) {
+        .Some(v) => v,
+        .None => return STATUS_BAD_OPTIONS,
+    }
+    let r = match decode_raster(input) {
+        .Some(v) => v,
+        .None => return STATUS_BAD_INPUT,
+    }
+    let g = bloodsheds.Grid.from_raster(r.clone())
+    let o = bloodsheds.CatchmentOptions.default()
+    o.routing = rt
+    o.xytype = xy
+    o.algorithm = alg
+    let res: Option<bloodsheds.Raster> = try {
+        Option.Some(g.catchment(x, y, r, o)?)
+    } catch {
+        _ => Option.None,
+    }
+    match res {
+        .Some(v) => emit_raster(v, mut out),
+        .None => STATUS_FAILED,
+    }
+}
+
+@export("bs_hand")
+pub fn bs_hand(fdir_bytes: [u8], dem_bytes: [u8], mask_bytes: [u8], routing: u32, return_index: u32, mut out: [u8]) -> i32 {
+    let rt = match routing_code(routing) {
+        .Some(v) => v,
+        .None => return STATUS_BAD_OPTIONS,
+    }
+    let fdir = match decode_raster(fdir_bytes) { .Some(v) => v, .None => return STATUS_BAD_INPUT }
+    let dem = match decode_raster(dem_bytes) { .Some(v) => v, .None => return STATUS_BAD_INPUT }
+    let mask = match decode_raster(mask_bytes) { .Some(v) => v, .None => return STATUS_BAD_INPUT }
+    let g = bloodsheds.Grid.from_raster(fdir.clone())
+    let o = bloodsheds.HandOptions.default()
+    o.routing = rt
+    o.return_index = return_index != 0u32
+    let res: Option<bloodsheds.Raster> = try {
+        Option.Some(g.compute_hand(fdir, dem, mask, o)?)
+    } catch {
+        _ => Option.None,
+    }
+    match res { .Some(v) => emit_raster(v, mut out), .None => STATUS_FAILED }
+}
+
+@export("bs_stream_order")
+pub fn bs_stream_order(fdir_bytes: [u8], mask_bytes: [u8], algorithm: u32, mut out: [u8]) -> i32 {
+    let alg = match alg_code(algorithm) { .Some(v) => v, .None => return STATUS_BAD_OPTIONS }
+    let fdir = match decode_raster(fdir_bytes) { .Some(v) => v, .None => return STATUS_BAD_INPUT }
+    let mask = match decode_raster(mask_bytes) { .Some(v) => v, .None => return STATUS_BAD_INPUT }
+    let g = bloodsheds.Grid.from_raster(fdir.clone())
+    let o = bloodsheds.StreamOrderOptions.default()
+    o.algorithm = alg
+    let res: Option<bloodsheds.Raster> = try {
+        Option.Some(g.stream_order(fdir, mask, o)?)
+    } catch {
+        _ => Option.None,
+    }
+    match res { .Some(v) => emit_raster(v, mut out), .None => STATUS_FAILED }
+}
+
+@export("bs_extract_river_network")
+pub fn bs_extract_river_network(fdir_bytes: [u8], mask_bytes: [u8], mut out: [u8]) -> i32 {
+    let fdir = match decode_raster(fdir_bytes) { .Some(v) => v, .None => return STATUS_BAD_INPUT }
+    let mask = match decode_raster(mask_bytes) { .Some(v) => v, .None => return STATUS_BAD_INPUT }
+    let g = bloodsheds.Grid.from_raster(fdir.clone())
+    let res: Option<bloodsheds.FeatureCollection> = try {
+        Option.Some(g.extract_river_network(fdir, mask, bloodsheds.RiverNetworkOptions.default())?)
+    } catch {
+        _ => Option.None,
+    }
+    match res {
+        .Some(fc) => write_str(fc.to_json(), mut out),
+        .None => STATUS_FAILED,
+    }
+}
+
+@export("bs_distance_to_outlet")
+pub fn bs_distance_to_outlet(
+    input: [u8], x: f64, y: f64, routing: u32, algorithm: u32, mut out: [u8],
+) -> i32 {
+    let rt = match routing_code(routing) { .Some(v) => v, .None => return STATUS_BAD_OPTIONS }
+    if rt == .Mfd { return STATUS_UNSUPPORTED }
+    let alg = match alg_code(algorithm) { .Some(v) => v, .None => return STATUS_BAD_OPTIONS }
+    let r = match decode_raster(input) { .Some(v) => v, .None => return STATUS_BAD_INPUT }
+    let g = bloodsheds.Grid.from_raster(r.clone())
+    let o = bloodsheds.DistanceToOutletOptions.default()
+    o.routing = rt
+    o.algorithm = alg
+    let res: Option<bloodsheds.Raster> = try {
+        Option.Some(g.distance_to_outlet(x, y, r, o)?)
+    } catch {
+        _ => Option.None,
+    }
+    match res { .Some(v) => emit_raster(v, mut out), .None => STATUS_FAILED }
+}
+
+@export("bs_distance_to_ridge")
+pub fn bs_distance_to_ridge(input: [u8], routing: u32, algorithm: u32, mut out: [u8]) -> i32 {
+    let rt = match routing_code(routing) { .Some(v) => v, .None => return STATUS_BAD_OPTIONS }
+    if rt == .Mfd { return STATUS_UNSUPPORTED }
+    let alg = match alg_code(algorithm) { .Some(v) => v, .None => return STATUS_BAD_OPTIONS }
+    let r = match decode_raster(input) { .Some(v) => v, .None => return STATUS_BAD_INPUT }
+    let g = bloodsheds.Grid.from_raster(r.clone())
+    let o = bloodsheds.DistanceToRidgeOptions.default()
+    o.routing = rt
+    o.algorithm = alg
+    let res: Option<bloodsheds.Raster> = try {
+        Option.Some(g.distance_to_ridge(r, o)?)
+    } catch {
+        _ => Option.None,
+    }
+    match res { .Some(v) => emit_raster(v, mut out), .None => STATUS_FAILED }
+}
+
+@export("bs_cell_dh")
+pub fn bs_cell_dh(dem_bytes: [u8], fdir_bytes: [u8], routing: u32, mut out: [u8]) -> i32 {
+    let rt = match routing_code(routing) { .Some(v) => v, .None => return STATUS_BAD_OPTIONS }
+    if rt == .Mfd { return STATUS_UNSUPPORTED }
+    let dem = match decode_raster(dem_bytes) { .Some(v) => v, .None => return STATUS_BAD_INPUT }
+    let fdir = match decode_raster(fdir_bytes) { .Some(v) => v, .None => return STATUS_BAD_INPUT }
+    let g = bloodsheds.Grid.from_raster(fdir.clone())
+    let o = bloodsheds.CellDhOptions.default()
+    o.routing = rt
+    let res: Option<bloodsheds.Raster> = try {
+        Option.Some(g.cell_dh(dem, fdir, o)?)
+    } catch {
+        _ => Option.None,
+    }
+    match res { .Some(v) => emit_raster(v, mut out), .None => STATUS_FAILED }
+}
+
+@export("bs_cell_distances")
+pub fn bs_cell_distances(input: [u8], routing: u32, mut out: [u8]) -> i32 {
+    let rt = match routing_code(routing) { .Some(v) => v, .None => return STATUS_BAD_OPTIONS }
+    if rt == .Mfd { return STATUS_UNSUPPORTED }
+    let r = match decode_raster(input) { .Some(v) => v, .None => return STATUS_BAD_INPUT }
+    let g = bloodsheds.Grid.from_raster(r.clone())
+    let o = bloodsheds.CellDistancesOptions.default()
+    o.routing = rt
+    let res: Option<bloodsheds.Raster> = try {
+        Option.Some(g.cell_distances(r, o)?)
+    } catch {
+        _ => Option.None,
+    }
+    match res { .Some(v) => emit_raster(v, mut out), .None => STATUS_FAILED }
+}
+
+@export("bs_cell_slopes")
+pub fn bs_cell_slopes(dem_bytes: [u8], fdir_bytes: [u8], routing: u32, mut out: [u8]) -> i32 {
+    let rt = match routing_code(routing) { .Some(v) => v, .None => return STATUS_BAD_OPTIONS }
+    if rt == .Mfd { return STATUS_UNSUPPORTED }
+    let dem = match decode_raster(dem_bytes) { .Some(v) => v, .None => return STATUS_BAD_INPUT }
+    let fdir = match decode_raster(fdir_bytes) { .Some(v) => v, .None => return STATUS_BAD_INPUT }
+    let g = bloodsheds.Grid.from_raster(fdir.clone())
+    let o = bloodsheds.CellSlopesOptions.default()
+    o.routing = rt
+    let res: Option<bloodsheds.Raster> = try {
+        Option.Some(g.cell_slopes(dem, fdir, o)?)
+    } catch {
+        _ => Option.None,
+    }
+    match res { .Some(v) => emit_raster(v, mut out), .None => STATUS_FAILED }
+}
+
+@export("bs_to_crs")
+pub fn bs_to_crs(input: [u8], epsg: u32, interpolation: u32, mut out: [u8]) -> i32 {
+    if interpolation > 1u32 { return STATUS_BAD_OPTIONS }
+    let crs = bloodsheds.Crs.epsg_code(epsg)
+    if !bloodsheds.crs_supported(crs) { return STATUS_UNSUPPORTED }
+    let r = match decode_raster(input) { .Some(v) => v, .None => return STATUS_BAD_INPUT }
+    let o = bloodsheds.ViewOptions.default()
+    o.interpolation = if interpolation == 0u32 { .Nearest } else { .Linear }
+    let res: Option<bloodsheds.Raster> = try {
+        Option.Some(r.to_crs(crs, o)?)
+    } catch {
+        _ => Option.None,
+    }
+    match res { .Some(v) => emit_raster(v, mut out), .None => STATUS_FAILED }
+}

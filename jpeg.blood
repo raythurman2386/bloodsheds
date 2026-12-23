@@ -1,0 +1,738 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bloodsheds contributors
+// SPDX-FileCopyrightText: JPEG baseline decoder following ITU T.81 / libjpeg conventions
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Baseline sequential JPEG decoder for GeoTIFF compression 7 tiles (YCbCr 4:2:0/4:2:2,
+/// grayscale), using a double-precision separable IDCT and libjpeg-style fixed-point
+/// YCbCr->RGB conversion and 3:1 fancy upsampling.
+namespace bloodsheds
+
+pub struct JpegTile {
+    pub width: u64
+    pub height: u64
+    pub channels: u64
+    pub pixels: Vec<u8>
+}
+
+struct HuffTable {
+    bits: Vec<u8>
+    huffval: Vec<u8>
+    maxcode: Vec<i32>
+    mincode: Vec<i32>
+    valptr: Vec<u16>
+    valid: bool
+}
+
+fn huff_empty() -> HuffTable {
+    HuffTable {
+        bits: Vec.filled(16u64, 0u8),
+        huffval: [],
+        maxcode: Vec.filled(17u64, -1i32),
+        mincode: Vec.filled(17u64, 0i32),
+        valptr: Vec.filled(17u64, 0u16),
+        valid: false,
+    }
+}
+
+struct JpegState {
+    quant: Vec<u16>
+    quant_valid: Vec<u8>
+    dc: Vec<HuffTable>
+    ac: Vec<HuffTable>
+    width: u64
+    height: u64
+    ncomp: u64
+    comp_id: Vec<u8>
+    comp_h: Vec<u8>
+    comp_v: Vec<u8>
+    comp_tq: Vec<u8>
+    restart_interval: u64
+    scan_n: u64
+    scan_id: Vec<u8>
+    scan_dc: Vec<u8>
+    scan_ac: Vec<u8>
+    entropy_start: u64
+    sof_seen: bool
+    sos_seen: bool
+}
+
+fn jpeg_state_empty() -> JpegState {
+    let dc: Vec<HuffTable> = []
+    let ac: Vec<HuffTable> = []
+    let k: u64 = 0u64
+    while k < 4u64 { dc.push(huff_empty()); ac.push(huff_empty()); k += 1u64 }
+    JpegState {
+        quant: Vec.filled(256u64, 0u16),
+        quant_valid: Vec.filled(4u64, 0u8),
+        dc, ac,
+        width: 0u64, height: 0u64, ncomp: 0u64,
+        comp_id: Vec.filled(4u64, 0u8),
+        comp_h: Vec.filled(4u64, 0u8),
+        comp_v: Vec.filled(4u64, 0u8),
+        comp_tq: Vec.filled(4u64, 0u8),
+        restart_interval: 0u64,
+        scan_n: 0u64,
+        scan_id: Vec.filled(4u64, 0u8),
+        scan_dc: Vec.filled(4u64, 0u8),
+        scan_ac: Vec.filled(4u64, 0u8),
+        entropy_start: 0u64,
+        sof_seen: false,
+        sos_seen: false,
+    }
+}
+
+fn jpeg_build_huff(mut t: HuffTable, bits: [u8], vals: Vec<u8>) -> () {
+    t.huffval = vals.clone()
+    let code: i32 = 0i32
+    let k: u64 = 0u64
+    let l: u64 = 1u64
+    while l <= 16u64 {
+        t.bits[l - 1u64] = bits[l - 1u64]
+        let cnt = bits[l - 1u64].to_i32()
+        if cnt > 0i32 {
+            t.mincode[l] = code
+            t.valptr[l] = k.to_u16()
+            code = code + cnt
+            t.maxcode[l] = code - 1i32
+            k = k + cnt.to_u64()
+        } else {
+            t.maxcode[l] = -1i32
+            t.mincode[l] = 0i32
+            t.valptr[l] = 0u16
+        }
+        code = code << 1
+        l += 1u64
+    }
+    t.valid = true
+}
+
+/// Parse JPEG markers/tables from a segment stream (tables stream or tile header).
+/// Returns the entropy start offset when a SOS marker is reached.
+fn jpeg_parse_segment(data: [u8], mut st: JpegState, want_sos: bool) -> u64 fails { ShedError } {
+    let n = data.len()
+    if n < 2u64 || data[0] != 255u8 || data[1] != 216u8 {
+        fail ShedError.Parse("JPEG segment missing SOI")
+    }
+    let pos: u64 = 2u64
+    while pos + 1u64 < n {
+        if data[pos] != 255u8 { pos += 1u64; continue }
+        while pos < n && data[pos] == 255u8 { pos += 1u64 }
+        if pos >= n { fail ShedError.Parse("truncated JPEG marker") }
+        let marker = data[pos]
+        pos += 1u64
+        if marker == 217u8 { return 0u64 } // EOI
+        if marker == 216u8 || marker == 1u8 { continue }
+        if marker >= 208u8 && marker <= 215u8 { continue }
+        if pos + 2u64 > n { fail ShedError.Parse("truncated JPEG segment length") }
+        let seglen = (data[pos].to_u64() << 8u64) | data[pos + 1u64].to_u64()
+        if seglen < 2u64 || pos + seglen > n { fail ShedError.Parse("truncated JPEG segment") }
+        let seg_start = pos + 2u64
+        let seg_end = pos + seglen
+        if marker == 219u8 { // DQT
+            let p = seg_start
+            while p < seg_end {
+                let pq_tq = data[p]
+                p += 1u64
+                let pq = pq_tq >> 4u8
+                let tq = (pq_tq & 15u8).to_u64()
+                if tq >= 4u64 { fail ShedError.Parse("bad JPEG quant table id") }
+                if pq == 0u8 {
+                    if p + 64u64 > seg_end { fail ShedError.Parse("truncated JPEG DQT") }
+                    let i: u64 = 0u64
+                    while i < 64u64 {
+                        st.quant[tq * 64u64 + i] = data[p + i].to_u16()
+                        i += 1u64
+                    }
+                    p += 64u64
+                } else if pq == 1u8 {
+                    if p + 128u64 > seg_end { fail ShedError.Parse("truncated JPEG DQT") }
+                    let i: u64 = 0u64
+                    while i < 64u64 {
+                        st.quant[tq * 64u64 + i] = ((data[p + i * 2u64].to_u16() << 8u16) | data[p + i * 2u64 + 1u64].to_u16())
+                        i += 1u64
+                    }
+                    p += 128u64
+                } else {
+                    fail ShedError.Parse("bad JPEG DQT precision")
+                }
+                st.quant_valid[tq] = 1u8
+            }
+        } else if marker == 196u8 { // DHT
+            let p = seg_start
+            while p < seg_end {
+                if p + 17u64 > seg_end { fail ShedError.Parse("truncated JPEG DHT") }
+                let tc_th = data[p]
+                p += 1u64
+                let tc = tc_th >> 4u8
+                let th = (tc_th & 15u8).to_u64()
+                if th >= 4u64 || tc > 1u8 { fail ShedError.Parse("bad JPEG Huffman table id") }
+                let bits: [u8; 16] = [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                let total: u64 = 0u64
+                let bi: u64 = 0u64
+                while bi < 16u64 {
+                    bits[bi] = data[p + bi]
+                    total += data[p + bi].to_u64()
+                    bi += 1u64
+                }
+                p += 16u64
+                if p + total > seg_end { fail ShedError.Parse("truncated JPEG Huffman values") }
+                let vals: Vec<u8> = Vec.with_capacity<u8>(total)
+                let vi: u64 = 0u64
+                while vi < total { vals.push(data[p + vi]); vi += 1u64 }
+                p += total
+                let t = huff_empty()
+                jpeg_build_huff(mut t, bits, vals)
+                if tc == 0u8 { st.dc[th] = t } else { st.ac[th] = t }
+            }
+        } else if marker == 221u8 { // DRI
+            if seg_end - seg_start < 2u64 { fail ShedError.Parse("truncated JPEG DRI") }
+            st.restart_interval = (data[seg_start].to_u64() << 8u64) | data[seg_start + 1u64].to_u64()
+        } else if marker == 192u8 || marker == 193u8 { // SOF0/SOF1 baseline/extended sequential
+            if seg_end - seg_start < 6u64 { fail ShedError.Parse("truncated JPEG SOF") }
+            let precision = data[seg_start]
+            if precision != 8u8 { fail ShedError.Unsupported("only 8-bit JPEG supported") }
+            st.height = (data[seg_start + 1u64].to_u64() << 8u64) | data[seg_start + 2u64].to_u64()
+            st.width = (data[seg_start + 3u64].to_u64() << 8u64) | data[seg_start + 4u64].to_u64()
+            let nc = data[seg_start + 5u64].to_u64()
+            if nc == 0u64 || nc > 4u64 { fail ShedError.Unsupported("unsupported JPEG component count") }
+            if seg_start + 6u64 + nc * 3u64 > seg_end { fail ShedError.Parse("truncated JPEG SOF components") }
+            st.ncomp = nc
+            let ci: u64 = 0u64
+            while ci < nc {
+                let base = seg_start + 6u64 + ci * 3u64
+                st.comp_id[ci] = data[base]
+                let hv = data[base + 1u64]
+                st.comp_h[ci] = hv >> 4u8
+                st.comp_v[ci] = hv & 15u8
+                st.comp_tq[ci] = data[base + 2u64]
+                if st.comp_h[ci] == 0u8 || st.comp_v[ci] == 0u8 || st.comp_h[ci] > 4u8 || st.comp_v[ci] > 4u8 {
+                    fail ShedError.Parse("bad JPEG sampling factors")
+                }
+                ci += 1u64
+            }
+            st.sof_seen = true
+        } else if marker == 218u8 { // SOS
+            if seg_end - seg_start < 1u64 { fail ShedError.Parse("truncated JPEG SOS") }
+            let ns = data[seg_start].to_u64()
+            if ns == 0u64 || ns > 4u64 || seg_start + 1u64 + ns * 2u64 + 3u64 > seg_end {
+                fail ShedError.Parse("truncated JPEG SOS header")
+            }
+            st.scan_n = ns
+            let si: u64 = 0u64
+            while si < ns {
+                let base = seg_start + 1u64 + si * 2u64
+                st.scan_id[si] = data[base]
+                let tdta = data[base + 1u64]
+                st.scan_dc[si] = tdta >> 4u8
+                st.scan_ac[si] = tdta & 15u8
+                si += 1u64
+            }
+            let ss = data[seg_start + 1u64 + ns * 2u64]
+            let se = data[seg_start + 2u64 + ns * 2u64]
+            let ahal = data[seg_start + 3u64 + ns * 2u64]
+            if ss != 0u8 || se != 63u8 || ahal != 0u8 {
+                fail ShedError.Unsupported("only baseline sequential JPEG scans are supported")
+            }
+            st.sos_seen = true
+            st.entropy_start = seg_end
+            if want_sos { return seg_end }
+        }
+        pos = seg_end
+    }
+    if want_sos { fail ShedError.Parse("JPEG missing SOS marker") }
+    0u64
+}
+
+@derive(Copy)
+struct BitState {
+    pos: u64
+    buf: u32
+    cnt: u32
+}
+
+fn jpeg_next_byte(data: [u8], mut r: BitState) -> u32 fails { ShedError } {
+    if r.pos >= data.len() { fail ShedError.Parse("truncated JPEG entropy data") }
+    let b = data[r.pos]
+    r.pos += 1u64
+    if b == 255u8 {
+        if r.pos >= data.len() { fail ShedError.Parse("truncated JPEG entropy data") }
+        let b2 = data[r.pos]
+        if b2 == 0u8 {
+            r.pos += 1u64
+            return 255u32
+        }
+        fail ShedError.Parse("unexpected JPEG marker in entropy data")
+    }
+    b.to_u32()
+}
+
+fn jpeg_read_bit(data: [u8], mut r: BitState) -> u32 fails { ShedError } {
+    if r.cnt == 0u32 {
+        r.buf = jpeg_next_byte(data, mut r)?
+        r.cnt = 8u32
+    }
+    r.cnt -= 1u32
+    (r.buf >> r.cnt) & 1u32
+}
+
+fn jpeg_read_bits(data: [u8], mut r: BitState, n: u32) -> u32 fails { ShedError } {
+    let v: u32 = 0u32
+    let i: u32 = 0u32
+    while i < n {
+        v = (v << 1u32) | jpeg_read_bit(data, mut r)?
+        i += 1u32
+    }
+    v
+}
+
+fn jpeg_decode_huff(data: [u8], mut r: BitState, tbl: HuffTable) -> i32 fails { ShedError } {
+    if !tbl.valid { fail ShedError.Parse("JPEG Huffman table missing") }
+    let code: i32 = 0i32
+    let l: u64 = 1u64
+    while l <= 16u64 {
+        let bit = jpeg_read_bit(data, mut r)?.to_i32()
+        code = (code << 1) | bit
+        if tbl.bits[l - 1u64] != 0u8 && code <= tbl.maxcode[l] {
+            let idx = tbl.valptr[l].to_i64() + (code - tbl.mincode[l]).to_i64()
+            if idx < 0i64 || idx.to_u64() >= tbl.huffval.len() { fail ShedError.Parse("bad JPEG Huffman code") }
+            return tbl.huffval[idx.to_u64()].to_i32()
+        }
+        l += 1u64
+    }
+    fail ShedError.Parse("invalid JPEG Huffman code")
+}
+
+fn jpeg_receive_extend(data: [u8], mut r: BitState, s: u32) -> i32 fails { ShedError } {
+    if s == 0u32 { return 0i32 }
+    let bits = jpeg_read_bits(data, mut r, s)?.to_i32()
+    let si = s.to_i32()
+    let half = 1i32 << (si - 1i32)
+    if bits < half {
+        bits - ((1i32 << si) - 1i32)
+    } else {
+        bits
+    }
+}
+
+// Zigzag index -> natural (row-major) index.
+const JPEG_ZIGZAG: [u64; 64] = [
+    0u64, 1u64, 8u64, 16u64, 9u64, 2u64, 3u64, 10u64,
+    17u64, 24u64, 32u64, 25u64, 18u64, 11u64, 4u64, 5u64,
+    12u64, 19u64, 26u64, 33u64, 40u64, 48u64, 41u64, 34u64,
+    27u64, 20u64, 13u64, 6u64, 7u64, 14u64, 21u64, 28u64,
+    35u64, 42u64, 49u64, 56u64, 57u64, 50u64, 43u64, 36u64,
+    29u64, 22u64, 15u64, 23u64, 30u64, 37u64, 44u64, 51u64,
+    58u64, 59u64, 52u64, 45u64, 38u64, 31u64, 39u64, 46u64,
+    53u64, 60u64, 61u64, 54u64, 47u64, 55u64, 62u64, 63u64,
+];
+
+// libjpeg ISLOW integer IDCT constants (CONST_BITS = 13, PASS1_BITS = 2).
+const IDCT_C: u64 = 13u64;
+const IDCT_P1: u64 = 2u64;
+
+fn descale_i64(x: i64, n: u64) -> i64 {
+    descale_signed(x, n)
+}
+
+fn jpeg_idct(coef: [i64], mut ws: Vec<i64>, mut out: Vec<u8>) -> () {
+    let f0298: i64 = 2446i64;
+    let f0390: i64 = 3196i64;
+    let f0541: i64 = 4433i64;
+    let f0765: i64 = 6270i64;
+    let f0899: i64 = 7373i64;
+    let f1175: i64 = 9633i64;
+    let f1501: i64 = 12299i64;
+    let f1847: i64 = 15137i64;
+    let f1961: i64 = 16069i64;
+    let f2053: i64 = 16819i64;
+    let f2562: i64 = 20995i64;
+    let f3072: i64 = 25172i64;
+    let c_shift = IDCT_C.to_i64();
+    // Pass 1: columns.
+    let c: u64 = 0u64;
+    while c < 8u64 {
+        let ac_nonzero = false;
+        let r: u64 = 1u64;
+        while r < 8u64 {
+            if coef[r * 8u64 + c] != 0i64 { ac_nonzero = true; r = 8u64 } else { r += 1u64 }
+        }
+        if !ac_nonzero {
+            let dc = coef[c] << 2i64;
+            let rr: u64 = 0u64;
+            while rr < 8u64 { ws[rr * 8u64 + c] = dc; rr += 1u64 }
+        } else {
+            let z2 = coef[16u64 + c];
+            let z3 = coef[48u64 + c];
+            let z1 = (z2 + z3) * f0541;
+            let tmp2 = z1 + z3 * (-f1847);
+            let tmp3 = z1 + z2 * f0765;
+            let z2b = coef[c];
+            let z3b = coef[32u64 + c];
+            let tmp0 = (z2b + z3b) << c_shift;
+            let tmp1 = (z2b - z3b) << c_shift;
+            let tmp10 = tmp0 + tmp3;
+            let tmp13 = tmp0 - tmp3;
+            let tmp11 = tmp1 + tmp2;
+            let tmp12 = tmp1 - tmp2;
+            let t0 = coef[56u64 + c];
+            let t1 = coef[40u64 + c];
+            let t2 = coef[24u64 + c];
+            let t3 = coef[8u64 + c];
+            let z1b = t0 + t3;
+            let z2c = t1 + t2;
+            let z3c = t0 + t2;
+            let z4 = t1 + t3;
+            let z5 = (z3c + z4) * f1175;
+            let z3d = z3c * (-f1961) + z5;
+            let z4d = z4 * (-f0390) + z5;
+            let p0 = t0 * f0298 + z1b * (-f0899) + z3d;
+            let p1 = t1 * f2053 + z2c * (-f2562) + z4d;
+            let p2 = t2 * f3072 + z2c * (-f2562) + z3d;
+            let p3 = t3 * f1501 + z1b * (-f0899) + z4d;
+            let sh1 = IDCT_C - IDCT_P1;
+            ws[c] = descale_i64(tmp10 + p3, sh1);
+            ws[56u64 + c] = descale_i64(tmp10 - p3, sh1);
+            ws[8u64 + c] = descale_i64(tmp11 + p2, sh1);
+            ws[48u64 + c] = descale_i64(tmp11 - p2, sh1);
+            ws[16u64 + c] = descale_i64(tmp12 + p1, sh1);
+            ws[40u64 + c] = descale_i64(tmp12 - p1, sh1);
+            ws[24u64 + c] = descale_i64(tmp13 + p0, sh1);
+            ws[32u64 + c] = descale_i64(tmp13 - p0, sh1);
+        }
+        c += 1u64;
+    }
+    // Pass 2: rows.
+    let sh2 = IDCT_C + IDCT_P1 + 3u64;
+    let row: u64 = 0u64;
+    while row < 8u64 {
+        let base = row * 8u64;
+        let ac_nonzero = false;
+        let cc: u64 = 1u64;
+        while cc < 8u64 {
+            if ws[base + cc] != 0i64 { ac_nonzero = true; cc = 8u64 } else { cc += 1u64 }
+        }
+        if !ac_nonzero {
+            let dcval = descale_i64(ws[base], IDCT_P1 + 3u64);
+            let col: u64 = 0u64;
+            while col < 8u64 {
+                out[base + col] = clamp_u8(dcval + 128i64);
+                col += 1u64;
+            }
+        } else {
+            let z2 = ws[base + 2u64];
+            let z3 = ws[base + 6u64];
+            let z1 = (z2 + z3) * f0541;
+            let tmp2 = z1 + z3 * (-f1847);
+            let tmp3 = z1 + z2 * f0765;
+            let z2b = ws[base];
+            let z3b = ws[base + 4u64];
+            let tmp0 = (z2b + z3b) << c_shift;
+            let tmp1 = (z2b - z3b) << c_shift;
+            let tmp10 = tmp0 + tmp3;
+            let tmp13 = tmp0 - tmp3;
+            let tmp11 = tmp1 + tmp2;
+            let tmp12 = tmp1 - tmp2;
+            let t0 = ws[base + 7u64];
+            let t1 = ws[base + 5u64];
+            let t2 = ws[base + 3u64];
+            let t3 = ws[base + 1u64];
+            let z1b = t0 + t3;
+            let z2c = t1 + t2;
+            let z3c = t0 + t2;
+            let z4 = t1 + t3;
+            let z5 = (z3c + z4) * f1175;
+            let z3d = z3c * (-f1961) + z5;
+            let z4d = z4 * (-f0390) + z5;
+            let p0 = t0 * f0298 + z1b * (-f0899) + z3d;
+            let p1 = t1 * f2053 + z2c * (-f2562) + z4d;
+            let p2 = t2 * f3072 + z2c * (-f2562) + z3d;
+            let p3 = t3 * f1501 + z1b * (-f0899) + z4d;
+            out[base] = clamp_u8(descale_i64(tmp10 + p3, sh2) + 128i64);
+            out[base + 1u64] = clamp_u8(descale_i64(tmp11 + p2, sh2) + 128i64);
+            out[base + 2u64] = clamp_u8(descale_i64(tmp12 + p1, sh2) + 128i64);
+            out[base + 3u64] = clamp_u8(descale_i64(tmp13 + p0, sh2) + 128i64);
+            out[base + 4u64] = clamp_u8(descale_i64(tmp13 - p0, sh2) + 128i64);
+            out[base + 5u64] = clamp_u8(descale_i64(tmp12 - p1, sh2) + 128i64);
+            out[base + 6u64] = clamp_u8(descale_i64(tmp11 - p2, sh2) + 128i64);
+            out[base + 7u64] = clamp_u8(descale_i64(tmp10 - p3, sh2) + 128i64);
+        }
+        row += 1u64;
+    }
+}
+
+fn jpeg_consume_restart(data: [u8], mut r: BitState) -> () fails { ShedError } {
+    r.buf = 0u32
+    r.cnt = 0u32
+    if r.pos + 1u64 >= data.len() { fail ShedError.Parse("truncated JPEG restart marker") }
+    if data[r.pos] != 255u8 { fail ShedError.Parse("expected JPEG restart marker") }
+    let p = r.pos
+    while p < data.len() && data[p] == 255u8 { p += 1u64 }
+    if p >= data.len() { fail ShedError.Parse("truncated JPEG restart marker") }
+    let m = data[p]
+    if m < 208u8 || m > 215u8 { fail ShedError.Parse("expected JPEG restart marker") }
+    r.pos = p + 1u64
+}
+
+fn jpeg_find_comp(st: JpegState, id: u8) -> i64 {
+    let i: u64 = 0u64
+    while i < st.ncomp {
+        if st.comp_id[i] == id { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+
+fn jpeg_upsample_component(
+    plane: [u8], pw: u64, ph: u64, width: u64, height: u64,
+    scale_x: u64, scale_y: u64,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(width * height)
+    if scale_x == 1u64 && scale_y == 1u64 {
+        let y: u64 = 0u64
+        while y < height {
+            let x: u64 = 0u64
+            while x < width {
+                let sy = std.f64.min(y.to_f64(), (ph - 1u64).to_f64()).to_u64()
+                let sx = std.f64.min(x.to_f64(), (pw - 1u64).to_f64()).to_u64()
+                out.push(plane[sy * pw + sx])
+                x += 1u64
+            }
+            y += 1u64
+        }
+        return out
+    }
+    if scale_x == 2u64 && scale_y == 2u64 {
+        let y: u64 = 0u64
+        while y < height {
+            let sy = y / 2u64;
+            let cur_row = std.f64.min(sy.to_f64(), (ph - 1u64).to_f64()).to_u64()
+            let nb_row: u64 = if (y % 2u64) == 0u64 {
+                if cur_row == 0u64 { 0u64 } else { cur_row - 1u64 }
+            } else {
+                std.f64.min((cur_row + 1u64).to_f64(), (ph - 1u64).to_f64()).to_u64()
+            }
+            let x: u64 = 0u64
+            while x < width {
+                let sx = x / 2u64;
+                let cur_col = std.f64.min(sx.to_f64(), (pw - 1u64).to_f64()).to_u64()
+                let nb_col: u64 = if (x % 2u64) == 0u64 {
+                    if cur_col == 0u64 { 0u64 } else { cur_col - 1u64 }
+                } else {
+                    std.f64.min((cur_col + 1u64).to_f64(), (pw - 1u64).to_f64()).to_u64()
+                }
+                let cv = plane[cur_row * pw + cur_col].to_i64() * 3i64 + plane[nb_row * pw + cur_col].to_i64()
+                let nv = plane[cur_row * pw + nb_col].to_i64() * 3i64 + plane[nb_row * pw + nb_col].to_i64()
+                let val: i64 = if (x % 2u64) == 0u64 {
+                    if cur_col == 0u64 { (cv * 4i64 + 8i64) >> 4i64 } else { (cv * 3i64 + nv + 8i64) >> 4i64 }
+                } else {
+                    if cur_col >= pw - 1u64 { (cv * 4i64 + 7i64) >> 4i64 } else { (cv * 3i64 + nv + 7i64) >> 4i64 }
+                }
+                let clamped = if val < 0i64 { 0i64 } else if val > 255i64 { 255i64 } else { val }
+                out.push(clamped.to_u8())
+                x += 1u64
+            }
+            y += 1u64
+        }
+        return out
+    }
+    // Generic fallback: nearest neighbor.
+    let y: u64 = 0u64
+    while y < height {
+        let sy = std.f64.min((y / scale_y).to_f64(), (ph - 1u64).to_f64()).to_u64()
+        let x: u64 = 0u64
+        while x < width {
+            let sx = std.f64.min((x / scale_x).to_f64(), (pw - 1u64).to_f64()).to_u64()
+            out.push(plane[sy * pw + sx])
+            x += 1u64
+        }
+        y += 1u64
+    }
+    out
+}
+
+fn descale_signed(x: i64, n: u64) -> i64 {
+    let ns = n.to_i64()
+    let add = 1i64 << (ns - 1i64)
+    let y = x + add
+    if y >= 0i64 {
+        y >> ns
+    } else {
+        -(((-y) + ((1i64 << ns) - 1i64)) >> ns)
+    }
+}
+
+fn clamp_u8(v: i64) -> u8 {
+    if v < 0i64 { 0u8 } else if v > 255i64 { 255u8 } else { v.to_u8() }
+}
+
+/// Decode a baseline JPEG tile (with optional TIFF JPEGTables stream) to RGB bytes.
+pub fn jpeg_decode_tile(data: [u8], tables: [u8], has_tables: bool) -> JpegTile fails { ShedError } {
+    let st = jpeg_state_empty()
+    if has_tables {
+        let _ = jpeg_parse_segment(tables, mut st, false)?
+    }
+    let ent_start = jpeg_parse_segment(data, mut st, true)?
+    if !st.sof_seen || !st.sos_seen { fail ShedError.Parse("JPEG missing SOF/SOS") }
+    if st.width == 0u64 || st.height == 0u64 { fail ShedError.Parse("JPEG has zero dimensions") }
+    if st.width > 100_000u64 || st.height > 100_000u64 { fail ShedError.BadInput("JPEG dimensions too large") }
+    if st.ncomp == 4u64 { fail ShedError.Unsupported("CMYK JPEG is not supported") }
+    // Validate quant tables exist.
+    let ci_check: u64 = 0u64
+    while ci_check < st.ncomp {
+        if st.quant_valid[st.comp_tq[ci_check].to_u64()] == 0u8 {
+            fail ShedError.Parse("JPEG quant table missing")
+        }
+        ci_check += 1u64
+    }
+    let max_h: u64 = 1u64
+    let max_v: u64 = 1u64
+    let ci: u64 = 0u64
+    while ci < st.ncomp {
+        if st.comp_h[ci].to_u64() > max_h { max_h = st.comp_h[ci].to_u64() }
+        if st.comp_v[ci].to_u64() > max_v { max_v = st.comp_v[ci].to_u64() }
+        ci += 1u64
+    }
+    let mcu_cols = (st.width + max_h * 8u64 - 1u64) / (max_h * 8u64)
+    let mcu_rows = (st.height + max_v * 8u64 - 1u64) / (max_v * 8u64)
+    // Component plane geometry and flat storage.
+    let comp_w: Vec<u64> = Vec.with_capacity<u64>(st.ncomp)
+    let comp_h_plane: Vec<u64> = Vec.with_capacity<u64>(st.ncomp)
+    let comp_off: Vec<u64> = Vec.with_capacity<u64>(st.ncomp)
+    let total_bytes: u64 = 0u64
+    ci = 0u64
+    while ci < st.ncomp {
+        let pw = mcu_cols * st.comp_h[ci].to_u64() * 8u64
+        let ph = mcu_rows * st.comp_v[ci].to_u64() * 8u64
+        comp_w.push(pw)
+        comp_h_plane.push(ph)
+        comp_off.push(total_bytes)
+        total_bytes += pw * ph
+        ci += 1u64
+    }
+    if total_bytes > 500_000_000u64 { fail ShedError.BadInput("JPEG too large") }
+    let plane_data: Vec<u8> = Vec.filled(total_bytes, 0u8)
+    let pred: Vec<i32> = Vec.filled(4u64, 0i32)
+    let coef: Vec<i64> = Vec.filled(64u64, 0i64)
+    let tmp: Vec<i64> = Vec.filled(64u64, 0i64)
+    let outb: Vec<u8> = Vec.filled(64u64, 0u8)
+    let r = BitState { pos: ent_start, buf: 0u32, cnt: 0u32 }
+    let mcu_index: u64 = 0u64
+    let my: u64 = 0u64
+    while my < mcu_rows {
+        let mx: u64 = 0u64
+        while mx < mcu_cols {
+            if st.restart_interval > 0u64 && mcu_index > 0u64 && (mcu_index % st.restart_interval) == 0u64 {
+                jpeg_consume_restart(data, mut r)?
+                let pi: u64 = 0u64
+                while pi < 4u64 { pred[pi] = 0i32; pi += 1u64 }
+            }
+            let si: u64 = 0u64
+            while si < st.scan_n {
+                let cidx_i = jpeg_find_comp(st, st.scan_id[si])
+                if cidx_i < 0i64 { fail ShedError.Parse("JPEG scan component not in SOF") }
+                let cidx = cidx_i.to_u64()
+                let ch = st.comp_h[cidx].to_u64()
+                let cv = st.comp_v[cidx].to_u64()
+                let tq = st.comp_tq[cidx].to_u64() * 64u64
+                let dct = st.dc[st.scan_dc[si].to_u64()]
+                let act = st.ac[st.scan_ac[si].to_u64()]
+                let by: u64 = 0u64
+                while by < cv {
+                    let bx: u64 = 0u64
+                    while bx < ch {
+                        // zero coefficients
+                        let zi: u64 = 0u64
+                        while zi < 64u64 { coef[zi] = 0i64; zi += 1u64 }
+                        let s_dc = jpeg_decode_huff(data, mut r, dct)?
+                        let diff = jpeg_receive_extend(data, mut r, s_dc.to_u32())?
+                        pred[cidx] = pred[cidx] + diff
+                        coef[0] = pred[cidx].to_i64() * st.quant[tq].to_i64()
+                        let k: u64 = 1u64
+                        while k < 64u64 {
+                            let rs = jpeg_decode_huff(data, mut r, act)?
+                            let rr = (rs >> 4) & 15
+                            let ss = rs & 15
+                            if ss == 0 {
+                                if rr == 15 {
+                                    k += 16u64
+                                } else {
+                                    k = 64u64
+                                }
+                            } else {
+                                k += rr.to_u64()
+                                if k >= 64u64 { k = 64u64 } else {
+                                    let val = jpeg_receive_extend(data, mut r, ss.to_u32())?
+                                    let nat = JPEG_ZIGZAG[k]
+                                    coef[nat] = val.to_i64() * st.quant[tq + k].to_i64()
+                                    k += 1u64
+                                }
+                            }
+                        }
+                        jpeg_idct(coef.view_of(), mut tmp, mut outb)
+                        let base = comp_off[cidx]
+                        let pw = comp_w[cidx]
+                        let block_x = (mx * ch + bx) * 8u64
+                        let block_y = (my * cv + by) * 8u64
+                        let oy: u64 = 0u64
+                        while oy < 8u64 {
+                            let ox: u64 = 0u64
+                            while ox < 8u64 {
+                                plane_data[base + (block_y + oy) * pw + block_x + ox] = outb[oy * 8u64 + ox]
+                                ox += 1u64
+                            }
+                            oy += 1u64
+                        }
+                        bx += 1u64
+                    }
+                    by += 1u64
+                }
+                si += 1u64
+            }
+            mcu_index += 1u64
+            mx += 1u64
+        }
+        my += 1u64
+    }
+    // Upsample each component to full resolution.
+    let full: Vec<Vec<u8>> = []
+    ci = 0u64
+    while ci < st.ncomp {
+        let off = comp_off[ci]
+        let pw = comp_w[ci]
+        let ph = comp_h_plane[ci]
+        let plane_slice: Vec<u8> = Vec.with_capacity<u8>(pw * ph)
+        let pi: u64 = 0u64
+        while pi < pw * ph { plane_slice.push(plane_data[off + pi]); pi += 1u64 }
+        let sx = max_h / st.comp_h[ci].to_u64()
+        let sy = max_v / st.comp_v[ci].to_u64()
+        let up = jpeg_upsample_component(plane_slice.view_of(), pw, ph, st.width, st.height, sx, sy)
+        full.push(up)
+        ci += 1u64
+    }
+    if st.ncomp == 1u64 {
+        return JpegTile { width: st.width, height: st.height, channels: 1u64, pixels: full[0].clone() }
+    }
+    if st.ncomp != 3u64 { fail ShedError.Unsupported("unsupported JPEG component count") }
+    let yplane = full[0].view_of()
+    let cbplane = full[1].view_of()
+    let crplane = full[2].view_of()
+    let n = st.width * st.height
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(n * 3u64)
+    let fix_1402: i64 = 91881i64
+    let fix_1772: i64 = 116130i64
+    let fix_034414: i64 = 22554i64
+    let fix_071414: i64 = 46802i64
+    let i: u64 = 0u64
+    while i < n {
+        let yy = yplane[i].to_i64()
+        let cb = cbplane[i].to_i64() - 128i64
+        let cr = crplane[i].to_i64() - 128i64
+        let rv = yy + descale_signed(fix_1402 * cr, 16u64)
+        let gv = yy + descale_signed((-fix_034414) * cb + (-fix_071414) * cr, 16u64)
+        let bv = yy + descale_signed(fix_1772 * cb, 16u64)
+        pixels.push(clamp_u8(rv))
+        pixels.push(clamp_u8(gv))
+        pixels.push(clamp_u8(bv))
+        i += 1u64
+    }
+    JpegTile { width: st.width, height: st.height, channels: 3u64, pixels }
+}

@@ -1,0 +1,202 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bloodsheds contributors
+// SPDX-FileCopyrightText: Copyright (c) 2016 Matt Bartos and pysheds contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// JSON / GeoJSON serializers for river networks, profiles, polygonize output and metadata.
+namespace bloodsheds
+
+fn push_point_json(mut out: str, p: (f64, f64)) {
+    out.push("[")
+    out.push(json_number(p.0))
+    out.push(", ")
+    out.push(json_number(p.1))
+    out.push("]")
+}
+
+pub fn FeatureCollection.to_json(fc: FeatureCollection) -> str {
+    let out = "{\"type\": \"FeatureCollection\", \"features\": ["
+    let i: u64 = 0u64
+    while i < fc.features.len() {
+        if i > 0u64 { out.push(", ") }
+        let f = fc.features[i]
+        out.push("{\"type\": \"Feature\", \"id\": ")
+        std.text.push_u64(mut out, f.id)
+        out.push(", \"geometry\": {\"type\": \"LineString\", \"coordinates\": [")
+        let j: u64 = 0u64
+        while j < f.coords.len() {
+            if j > 0u64 { out.push(", ") }
+            push_point_json(mut out, f.coords[j])
+            j += 1u64
+        }
+        out.push("]}, \"properties\": {}}")
+        i += 1u64
+    }
+    out.push("]}")
+    out
+}
+
+pub fn ProfilesResult.to_json(pr: ProfilesResult) -> str {
+    let out = "{\"profiles\": ["
+    let i: u64 = 0u64
+    while i < pr.profiles.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push("[")
+        let p = pr.profiles[i]
+        let j: u64 = 0u64
+        while j < p.len() {
+            if j > 0u64 { out.push(", ") }
+            std.text.push_i64(mut out, p[j])
+            j += 1u64
+        }
+        out.push("]")
+        i += 1u64
+    }
+    out.push("], \"connections\": {")
+    let ci: u64 = 0u64
+    while ci < pr.connections.len() {
+        if ci > 0u64 { out.push(", ") }
+        out.push("\"")
+        std.text.push_i64(mut out, pr.connections[ci].0)
+        out.push("\": ")
+        std.text.push_i64(mut out, pr.connections[ci].1)
+        ci += 1u64
+    }
+    out.push("}}")
+    out
+}
+
+fn push_ring_json(mut out: str, ring: Vec<(f64, f64)>) {
+    out.push("[")
+    let i: u64 = 0u64
+    while i < ring.len() {
+        if i > 0u64 { out.push(", ") }
+        push_point_json(mut out, ring[i])
+        i += 1u64
+    }
+    out.push("]")
+}
+
+fn push_polygon_coords(mut out: str, poly: PolygonGeom) {
+    out.push("[")
+    push_ring_json(mut out, poly.exterior)
+    for hole in poly.holes {
+        out.push(", ")
+        push_ring_json(mut out, hole)
+    }
+    out.push("]")
+}
+
+pub fn Geometry.to_json(g: Geometry) -> str {
+    let out = ""
+    match g {
+        Geometry.Polygon(p) => {
+            out.push("{\"type\": \"Polygon\", \"coordinates\": ")
+            push_polygon_coords(mut out, p)
+            out.push("}")
+        },
+        Geometry.MultiPolygon(ps) => {
+            out.push("{\"type\": \"MultiPolygon\", \"coordinates\": [")
+            let i: u64 = 0u64
+            while i < ps.len() {
+                if i > 0u64 { out.push(", ") }
+                push_polygon_coords(mut out, ps[i].clone())
+                i += 1u64
+            }
+            out.push("]}")
+        },
+    }
+    out
+}
+
+pub fn ShapeFeature.to_json(sf: ShapeFeature) -> str {
+    let out = "{\"type\": \"Feature\", \"geometry\": "
+    out.push(sf.geometry.to_json())
+    out.push(", \"properties\": {\"value\": ")
+    out.push(json_number(sf.value))
+    out.push("}}")
+    out
+}
+
+pub fn polygonize_to_json(features: Vec<ShapeFeature>) -> str {
+    let out = "{\"type\": \"FeatureCollection\", \"features\": ["
+    let i: u64 = 0u64
+    while i < features.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(features[i].to_json())
+        i += 1u64
+    }
+    out.push("]}")
+    out
+}
+
+pub fn raster_info_json(r: Raster) -> str {
+    let b = r.vf.bbox()
+    let e = r.vf.extent()
+    let out = "{"
+    out.push("\"shape\": [")
+    let sh = r.shape()
+    let i: u64 = 0u64
+    while i < sh.len() {
+        if i > 0u64 { out.push(", ") }
+        std.text.push_u64(mut out, sh[i])
+        i += 1u64
+    }
+    out.push("], \"rows\": ")
+    std.text.push_u64(mut out, r.vf.rows)
+    out.push(", \"cols\": ")
+    std.text.push_u64(mut out, r.vf.cols)
+    out.push(", \"bands\": ")
+    std.text.push_u64(mut out, r.bands)
+    out.push(", \"dtype\": ")
+    out.push(json_string(r.dtype.name()))
+    out.push(", \"crs\": ")
+    out.push(json_string(r.vf.crs.srs()))
+    out.push(", \"nodata\": ")
+    out.push(json_number(r.vf.nodata))
+    out.push(", \"affine\": [")
+    out.push(json_number(r.vf.affine.a)); out.push(", ")
+    out.push(json_number(r.vf.affine.b)); out.push(", ")
+    out.push(json_number(r.vf.affine.c)); out.push(", ")
+    out.push(json_number(r.vf.affine.d)); out.push(", ")
+    out.push(json_number(r.vf.affine.e)); out.push(", ")
+    out.push(json_number(r.vf.affine.f))
+    out.push("], \"bbox\": [")
+    out.push(json_number(b.0)); out.push(", ")
+    out.push(json_number(b.1)); out.push(", ")
+    out.push(json_number(b.2)); out.push(", ")
+    out.push(json_number(b.3))
+    out.push("], \"extent\": [")
+    out.push(json_number(e.0)); out.push(", ")
+    out.push(json_number(e.1)); out.push(", ")
+    out.push(json_number(e.2)); out.push(", ")
+    out.push(json_number(e.3))
+    out.push("], \"mask_count\": ")
+    let mc: u64 = 0u64
+    let k: u64 = 0u64
+    while k < r.vf.mask.len() { if r.vf.mask[k] != 0u8 { mc += 1u64 }; k += 1u64 }
+    std.text.push_u64(mut out, mc)
+    out.push("}")
+    out
+}
+
+pub fn snap_result_to_json(sr: SnapResult) -> str {
+    let out = "{\"points\": ["
+    let i: u64 = 0u64
+    while i < sr.points.len() {
+        if i > 0u64 { out.push(", ") }
+        push_point_json(mut out, sr.points[i])
+        i += 1u64
+    }
+    out.push("]")
+    if sr.dist is .Some(d) {
+        out.push(", \"dist\": [")
+        let j: u64 = 0u64
+        while j < d.len() {
+            if j > 0u64 { out.push(", ") }
+            out.push(json_number(d[j]))
+            j += 1u64
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}

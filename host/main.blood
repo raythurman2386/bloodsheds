@@ -1,0 +1,530 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bloodsheds contributors
+// SPDX-FileCopyrightText: Copyright (c) 2016 Matt Bartos and pysheds contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Native CLI host for the pure-Blood `bloodsheds` core (capabilities Fs/Stdio/Env).
+namespace bloodsheds_cli
+
+fn load_input(args: [str], path: str) -> bloodsheds.Raster needs { std.sys.Fs } fails { CliError } {
+    let band = flag_u64(args, "band", 1u64)?
+    let crs_opt = flag_opt_crs(args, "crs")?
+    let r = load_raster(path, band, crs_opt)?
+    match flag_value(args, "window") {
+        .None => r,
+        .Some(wtext) => {
+            let parts = wtext.split(",")
+            if parts.len() != 4u64 { fail CliError { message: "--window needs xmin,ymin,xmax,ymax" } }
+            let w: (f64, f64, f64, f64) = (
+                try { bloodsheds.parse_float_token(parts[0])? } catch { e => fail shed_err(e) },
+                try { bloodsheds.parse_float_token(parts[1])? } catch { e => fail shed_err(e) },
+                try { bloodsheds.parse_float_token(parts[2])? } catch { e => fail shed_err(e) },
+                try { bloodsheds.parse_float_token(parts[3])? } catch { e => fail shed_err(e) },
+            )
+            let bytes = read_bytes(path)?
+            let o = bloodsheds.ReadRasterOptions.default()
+            o.band = band
+            o.window = .Some(w)
+            o.window_crs = flag_opt_crs(args, "window-crs")?
+            try { bloodsheds.read_raster_bytes(bytes.view_of(), o)? } catch { e => fail shed_err(e) }
+        },
+    }
+}
+
+fn load_fdir_input(args: [str], path: str) -> bloodsheds.Raster needs { std.sys.Fs } fails { CliError } {
+    if flag_value(args, "band") is .Some(_) || flag_value(args, "window") is .Some(_) {
+        return load_input(args, path)?
+    }
+    load_raster_multi(path, flag_opt_crs(args, "crs")?)?
+}
+
+fn write_opts(args: [str]) -> bloodsheds.WriteRasterOptions fails { CliError } {
+    let o = bloodsheds.WriteRasterOptions.default()
+    o.blockxsize = flag_u64(args, "blockxsize", 256u64)?
+    o.blockysize = flag_u64(args, "blockysize", 256u64)?
+    o.compress = flag_str(args, "compress", "")
+    o.interpolation = flag_interp(args)?
+    match flag_value(args, "dtype") {
+        .None => {},
+        .Some(t) => {
+            o.dtype = .Some(try { bloodsheds.Dtype.from_name(t)? } catch { e => fail shed_err(e) })
+        },
+    }
+    o.nodata = flag_opt_f64(args, "nodata")?
+    o
+}
+
+fn common_value_flags() -> Vec<str> {
+    ["band", "crs", "window", "window-crs", "routing", "algorithm", "dirmap",
+     "flats", "pits", "nodata-out", "cycle-size", "method", "xytype", "snap",
+     "x", "y", "pour-value", "weights", "efficiency", "eps", "max-iter",
+     "blockxsize", "blockysize", "compress", "dtype", "nodata", "interpolation",
+     "pad", "affine", "shape", "connectivity", "xy", "mask-threshold", "fill",
+     "default-value", "out-shape", "transform", "target-crs", "fmt", "delimiter"].to_vec()
+}
+
+fn common_bool_flags() -> Vec<str> {
+    ["return-index", "return-dist", "no-endpoint", "all-touched", "values", "clip", "invert"].to_vec()
+}
+
+fn parse_dirmap_opt(args: [str]) -> [i64; 8] fails { CliError } {
+    flag_dirmap(args)?
+}
+
+fn parse_window_or_none(args: [str]) -> Option<(f64, f64, f64, f64)> fails { CliError } {
+    match flag_value(args, "window") {
+        .None => .None,
+        .Some(wtext) => {
+            let parts = wtext.split(",")
+            if parts.len() != 4u64 { fail CliError { message: "--window needs xmin,ymin,xmax,ymax" } }
+            let x0 = try { bloodsheds.parse_float_token(parts[0])? } catch { e => fail shed_err(e) }
+            let y0 = try { bloodsheds.parse_float_token(parts[1])? } catch { e => fail shed_err(e) }
+            let x1 = try { bloodsheds.parse_float_token(parts[2])? } catch { e => fail shed_err(e) }
+            let y1 = try { bloodsheds.parse_float_token(parts[3])? } catch { e => fail shed_err(e) }
+            .Some((x0, y0, x1, y1))
+        },
+    }
+}
+
+fn parse_mask_threshold(args: [str], r: bloodsheds.Raster) -> bloodsheds.Raster fails { CliError } {
+    match flag_opt_f64(args, "mask-threshold")? {
+        .None => r.clone(),
+        .Some(t) => {
+            let vals: Vec<f64> = Vec.with_capacity<f64>(r.data.len())
+            let i: u64 = 0u64
+            while i < r.data.len() {
+                vals.push(if r.data[i] > t { 1.0 } else { 0.0 })
+                i += 1u64
+            }
+            try { bloodsheds.Raster.new(vals, 1u64, r.vf.clone(), bloodsheds.Dtype.Bool, r.metadata)? } catch { e => fail shed_err(e) }
+        },
+    }
+}
+
+fn cmd_info(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { CliError } {
+    let pos = positional_args(args, common_value_flags(), common_bool_flags())?
+    if pos.len() != 1u64 { fail CliError { message: "usage: info <input>" } }
+    let r = load_input(args, pos[0])?
+    write_stdout(bloodsheds.raster_info_json(r))?
+}
+
+fn cmd_flowdir(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { CliError } {
+    let pos = positional_args(args, common_value_flags(), common_bool_flags())?
+    if pos.len() != 2u64 { fail CliError { message: "usage: flowdir <input> <output>" } }
+    let r = load_input(args, pos[0])?
+    let g = bloodsheds.Grid.from_raster(r.clone())
+    let o = bloodsheds.FlowDirOptions.default()
+    o.routing = flag_routing(args)?
+    o.flats = flag_f64(args, "flats", -1.0)?
+    o.pits = flag_f64(args, "pits", -2.0)?
+    o.nodata_out = flag_opt_f64(args, "nodata-out")?
+    o.dirmap = parse_dirmap_opt(args)?
+    o.view.interpolation = flag_interp(args)?
+    let out = try { g.flowdir(r, o)? } catch { e => fail shed_err(e) }
+    save_raster(pos[1], out, write_opts(args)?)?
+}
+
+fn cmd_fill_depressions(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { CliError } {
+    let pos = positional_args(args, common_value_flags(), common_bool_flags())?
+    if pos.len() != 2u64 { fail CliError { message: "usage: fill-depressions <input> <output>" } }
+    let r = load_input(args, pos[0])?
+    let g = bloodsheds.Grid.from_raster(r.clone())
+    let nd = flag_opt_f64(args, "nodata-out")?
+    let out = try { g.fill_depressions(r, nd, bloodsheds.ViewOptions.default())? } catch { e => fail shed_err(e) }
+    save_raster(pos[1], out, write_opts(args)?)?
+}
+
+fn cmd_fill_pits(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { CliError } {
+    let pos = positional_args(args, common_value_flags(), common_bool_flags())?
+    if pos.len() != 2u64 { fail CliError { message: "usage: fill-pits <input> <output>" } }
+    let r = load_input(args, pos[0])?
+    let g = bloodsheds.Grid.from_raster(r.clone())
+    let o = bloodsheds.FillPitsOptions.default()
+    o.nodata_out = flag_opt_f64(args, "nodata-out")?
+    let out = try { g.fill_pits(r, o)? } catch { e => fail shed_err(e) }
+    save_raster(pos[1], out, write_opts(args)?)?
+}
+
+fn cmd_resolve_flats(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { CliError } {
+    let pos = positional_args(args, common_value_flags(), common_bool_flags())?
+    if pos.len() != 2u64 { fail CliError { message: "usage: resolve-flats <input> <output>" } }
+    let r = load_input(args, pos[0])?
+    let g = bloodsheds.Grid.from_raster(r.clone())
+    let o = bloodsheds.ResolveFlatsOptions.default()
+    o.nodata_out = flag_opt_f64(args, "nodata-out")?
+    o.eps = flag_f64(args, "eps", 1e-5)?
+    o.max_iter = flag_u64(args, "max-iter", 1000u64)?
+    let out = try { g.resolve_flats(r, o)? } catch { e => fail shed_err(e) }
+    save_raster(pos[1], out, write_opts(args)?)?
+}
+
+fn cmd_detect(args: [str], mode: u8) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { CliError } {
+    let pos = positional_args(args, common_value_flags(), common_bool_flags())?
+    if pos.len() != 2u64 { fail CliError { message: "usage: detect-<pits|depressions|flats> <input> <output>" } }
+    let r = load_input(args, pos[0])?
+    let g = bloodsheds.Grid.from_raster(r.clone())
+    let out = if mode == 0u8 {
+        try { g.detect_pits(r, bloodsheds.ViewOptions.default())? } catch { e => fail shed_err(e) }
+    } else if mode == 1u8 {
+        try { g.detect_depressions(r, bloodsheds.ViewOptions.default())? } catch { e => fail shed_err(e) }
+    } else {
+        try { g.detect_flats(r, bloodsheds.ViewOptions.default())? } catch { e => fail shed_err(e) }
+    }
+    save_raster(pos[1], out, write_opts(args)?)?
+}
+
+fn cmd_accumulation(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { CliError } {
+    let pos = positional_args(args, common_value_flags(), common_bool_flags())?
+    if pos.len() != 2u64 { fail CliError { message: "usage: accumulation <fdir> <output>" } }
+    let fdir = load_fdir_input(args, pos[0])?
+    let g = bloodsheds.Grid.from_raster(fdir.clone())
+    let o = bloodsheds.AccumulationOptions.default()
+    o.routing = flag_routing(args)?
+    o.algorithm = flag_algorithm(args)?
+    o.dirmap = parse_dirmap_opt(args)?
+    o.nodata_out = flag_f64(args, "nodata-out", 0.0)?
+    o.cycle_size = flag_u64(args, "cycle-size", 1u64)?
+    match flag_value(args, "weights") {
+        .None => {},
+        .Some(p) => { o.weights = .Some(load_input(args, p)?) },
+    }
+    match flag_value(args, "efficiency") {
+        .None => {},
+        .Some(p) => { o.efficiency = .Some(load_input(args, p)?) },
+    }
+    let out = try { g.accumulation(fdir, o)? } catch { e => fail shed_err(e) }
+    save_raster(pos[1], out, write_opts(args)?)?
+}
+
+fn cmd_catchment(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { CliError } {
+    let pos = positional_args(args, common_value_flags(), common_bool_flags())?
+    if pos.len() != 2u64 { fail CliError { message: "usage: catchment <fdir> <output> --x X --y Y" } }
+    let fdir = load_fdir_input(args, pos[0])?
+    let g = bloodsheds.Grid.from_raster(fdir.clone())
+    let o = bloodsheds.CatchmentOptions.default()
+    let x = flag_f64(args, "x", 0.0)?
+    let y = flag_f64(args, "y", 0.0)?
+    if (flag_value(args, "x") is .None) || (flag_value(args, "y") is .None) {
+        fail CliError { message: "catchment requires --x and --y" }
+    }
+    o.pour_value = flag_opt_f64(args, "pour-value")?
+    o.dirmap = parse_dirmap_opt(args)?
+    o.nodata_out = flag_f64(args, "nodata-out", 0.0)?
+    o.xytype = flag_xytype(args)?
+    o.routing = flag_routing(args)?
+    o.snap = flag_snap(args)?
+    o.algorithm = flag_algorithm(args)?
+    let out = try { g.catchment(x, y, fdir, o)? } catch { e => fail shed_err(e) }
+    save_raster(pos[1], out, write_opts(args)?)?
+}
+
+fn cmd_hand(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { CliError } {
+    let pos = positional_args(args, common_value_flags(), common_bool_flags())?
+    if pos.len() != 4u64 { fail CliError { message: "usage: hand <fdir> <dem> <mask> <output>" } }
+    let fdir = load_fdir_input(args, pos[0])?
+    let dem = load_input(args, pos[1])?
+    let mask = load_input(args, pos[2])?
+    let g = bloodsheds.Grid.from_raster(fdir.clone())
+    let o = bloodsheds.HandOptions.default()
+    o.dirmap = parse_dirmap_opt(args)?
+    o.nodata_out = flag_opt_f64(args, "nodata-out")?
+    o.routing = flag_routing(args)?
+    o.return_index = flag_present(args, "return-index")
+    o.algorithm = flag_algorithm(args)?
+    let out = try { g.compute_hand(fdir, dem, mask, o)? } catch { e => fail shed_err(e) }
+    save_raster(pos[3], out, write_opts(args)?)?
+}
+
+fn cmd_stream_order(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { CliError } {
+    let pos = positional_args(args, common_value_flags(), common_bool_flags())?
+    if pos.len() != 3u64 { fail CliError { message: "usage: stream-order <fdir> <mask> <output>" } }
+    let fdir = load_fdir_input(args, pos[0])?
+    let mask = load_input(args, pos[1])?
+    let g = bloodsheds.Grid.from_raster(fdir.clone())
+    let o = bloodsheds.StreamOrderOptions.default()
+    o.dirmap = parse_dirmap_opt(args)?
+    o.nodata_out = flag_f64(args, "nodata-out", 0.0)?
+    o.routing = flag_routing(args)?
+    o.algorithm = flag_algorithm(args)?
+    let out = try { g.stream_order(fdir, mask, o)? } catch { e => fail shed_err(e) }
+    save_raster(pos[2], out, write_opts(args)?)?
+}
+
+fn cmd_extract_network(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { CliError } {
+    let pos = positional_args(args, common_value_flags(), common_bool_flags())?
+    if pos.len() != 3u64 { fail CliError { message: "usage: extract-river-network <fdir> <mask> <output.geojson>" } }
+    let fdir = load_fdir_input(args, pos[0])?
+    let mask = load_input(args, pos[1])?
+    let g = bloodsheds.Grid.from_raster(fdir.clone())
+    let o = bloodsheds.RiverNetworkOptions.default()
+    o.dirmap = parse_dirmap_opt(args)?
+    o.routing = flag_routing(args)?
+    o.algorithm = flag_algorithm(args)?
+    let fc = try { g.extract_river_network(fdir, mask, o)? } catch { e => fail shed_err(e) }
+    write_text(pos[2], fc.to_json())?
+}
+
+fn cmd_extract_profiles(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { CliError } {
+    let pos = positional_args(args, common_value_flags(), common_bool_flags())?
+    if pos.len() != 3u64 { fail CliError { message: "usage: extract-profiles <fdir> <mask> <output.json>" } }
+    let fdir = load_fdir_input(args, pos[0])?
+    let mask = load_input(args, pos[1])?
+    let g = bloodsheds.Grid.from_raster(fdir.clone())
+    let o = bloodsheds.ProfilesOptions.default()
+    o.dirmap = parse_dirmap_opt(args)?
+    o.include_endpoint = !flag_present(args, "no-endpoint")
+    o.routing = flag_routing(args)?
+    o.algorithm = flag_algorithm(args)?
+    let pr = try { g.extract_profiles(fdir, mask, o)? } catch { e => fail shed_err(e) }
+    write_text(pos[2], pr.to_json())?
+}
+
+fn cmd_distance_to_outlet(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { CliError } {
+    let pos = positional_args(args, common_value_flags(), common_bool_flags())?
+    if pos.len() != 2u64 { fail CliError { message: "usage: distance-to-outlet <fdir> <output> --x X --y Y" } }
+    let fdir = load_fdir_input(args, pos[0])?
+    let g = bloodsheds.Grid.from_raster(fdir.clone())
+    let o = bloodsheds.DistanceToOutletOptions.default()
+    let x = flag_f64(args, "x", 0.0)?
+    let y = flag_f64(args, "y", 0.0)?
+    if (flag_value(args, "x") is .None) || (flag_value(args, "y") is .None) {
+        fail CliError { message: "distance-to-outlet requires --x and --y" }
+    }
+    o.weights = match flag_value(args, "weights") { .None => .None, .Some(p) => .Some(load_input(args, p)?) }
+    o.dirmap = parse_dirmap_opt(args)?
+    o.nodata_out = flag_f64(args, "nodata-out", std.f64.NAN)?
+    o.routing = flag_routing(args)?
+    o.method = flag_str(args, "method", "shortest")
+    o.xytype = flag_xytype(args)?
+    o.snap = flag_snap(args)?
+    o.algorithm = flag_algorithm(args)?
+    let out = try { g.distance_to_outlet(x, y, fdir, o)? } catch { e => fail shed_err(e) }
+    save_raster(pos[1], out, write_opts(args)?)?
+}
+
+fn cmd_distance_to_ridge(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { CliError } {
+    let pos = positional_args(args, common_value_flags(), common_bool_flags())?
+    if pos.len() != 2u64 { fail CliError { message: "usage: distance-to-ridge <fdir> <output>" } }
+    let fdir = load_fdir_input(args, pos[0])?
+    let g = bloodsheds.Grid.from_raster(fdir.clone())
+    let o = bloodsheds.DistanceToRidgeOptions.default()
+    o.weights = match flag_value(args, "weights") { .None => .None, .Some(p) => .Some(load_input(args, p)?) }
+    o.dirmap = parse_dirmap_opt(args)?
+    o.nodata_out = flag_f64(args, "nodata-out", std.f64.NAN)?
+    o.routing = flag_routing(args)?
+    o.algorithm = flag_algorithm(args)?
+    o.cycle_size = flag_u64(args, "cycle-size", 1u64)?
+    let out = try { g.distance_to_ridge(fdir, o)? } catch { e => fail shed_err(e) }
+    save_raster(pos[1], out, write_opts(args)?)?
+}
+
+fn cmd_cell_dh(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { CliError } {
+    let pos = positional_args(args, common_value_flags(), common_bool_flags())?
+    if pos.len() != 3u64 { fail CliError { message: "usage: cell-dh <dem> <fdir> <output>" } }
+    let dem = load_input(args, pos[0])?
+    let fdir = load_fdir_input(args, pos[1])?
+    let g = bloodsheds.Grid.from_raster(fdir.clone())
+    let o = bloodsheds.CellDhOptions.default()
+    o.dirmap = parse_dirmap_opt(args)?
+    o.nodata_out = flag_f64(args, "nodata-out", std.f64.NAN)?
+    o.routing = flag_routing(args)?
+    let out = try { g.cell_dh(dem, fdir, o)? } catch { e => fail shed_err(e) }
+    save_raster(pos[2], out, write_opts(args)?)?
+}
+
+fn cmd_cell_distances(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { CliError } {
+    let pos = positional_args(args, common_value_flags(), common_bool_flags())?
+    if pos.len() != 2u64 { fail CliError { message: "usage: cell-distances <fdir> <output>" } }
+    let fdir = load_fdir_input(args, pos[0])?
+    let g = bloodsheds.Grid.from_raster(fdir.clone())
+    let o = bloodsheds.CellDistancesOptions.default()
+    o.dirmap = parse_dirmap_opt(args)?
+    o.nodata_out = flag_f64(args, "nodata-out", std.f64.NAN)?
+    o.routing = flag_routing(args)?
+    let out = try { g.cell_distances(fdir, o)? } catch { e => fail shed_err(e) }
+    save_raster(pos[1], out, write_opts(args)?)?
+}
+
+fn cmd_cell_slopes(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { CliError } {
+    let pos = positional_args(args, common_value_flags(), common_bool_flags())?
+    if pos.len() != 3u64 { fail CliError { message: "usage: cell-slopes <dem> <fdir> <output>" } }
+    let dem = load_input(args, pos[0])?
+    let fdir = load_fdir_input(args, pos[1])?
+    let g = bloodsheds.Grid.from_raster(fdir.clone())
+    let o = bloodsheds.CellSlopesOptions.default()
+    o.dirmap = parse_dirmap_opt(args)?
+    o.nodata_out = flag_f64(args, "nodata-out", std.f64.NAN)?
+    o.routing = flag_routing(args)?
+    let out = try { g.cell_slopes(dem, fdir, o)? } catch { e => fail shed_err(e) }
+    save_raster(pos[2], out, write_opts(args)?)?
+}
+
+fn parse_xy_pairs(text: str) -> Vec<(f64, f64)> fails { CliError } {
+    let pairs: Vec<(f64, f64)> = []
+    for item in text.split(";") {
+        let t = item.trim()
+        if t.len() == 0u64 { continue }
+        let parts = t.split(",")
+        if parts.len() != 2u64 { fail CliError { message: "xy pairs must be x,y;x,y" } }
+        let x = try { bloodsheds.parse_float_token(parts[0])? } catch { e => fail shed_err(e) }
+        let y = try { bloodsheds.parse_float_token(parts[1])? } catch { e => fail shed_err(e) }
+        pairs.push((x, y))
+    }
+    if pairs.len() == 0u64 { fail CliError { message: "no xy pairs given" } }
+    pairs
+}
+
+fn cmd_snap(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { CliError } {
+    let pos = positional_args(args, common_value_flags(), common_bool_flags())?
+    if pos.len() != 2u64 && pos.len() != 3u64 {
+        fail CliError { message: "usage: snap <mask> <x,y[;x,y]> [output.json]" }
+    }
+    let mask = load_input(args, pos[0])?
+    let g = bloodsheds.Grid.from_raster(mask.clone())
+    let xy = parse_xy_pairs(pos[1])?
+    let sr = try { g.snap_to_mask(mask, xy, flag_present(args, "return-dist"), bloodsheds.ViewOptions.default())? } catch { e => fail shed_err(e) }
+    let text = bloodsheds.snap_result_to_json(sr)
+    if pos.len() == 3u64 { write_text(pos[2], text)? } else { write_stdout(text)? }
+}
+
+fn parse_affine_flag(args: [str]) -> Option<bloodsheds.Affine> fails { CliError } {
+    match flag_value(args, "affine") {
+        .None => .None,
+        .Some(t) => {
+            let parts = t.split(",")
+            if parts.len() != 6u64 { fail CliError { message: "--affine needs a,b,c,d,e,f" } }
+            let a = try { bloodsheds.parse_float_token(parts[0])? } catch { e => fail shed_err(e) }
+            let b = try { bloodsheds.parse_float_token(parts[1])? } catch { e => fail shed_err(e) }
+            let c = try { bloodsheds.parse_float_token(parts[2])? } catch { e => fail shed_err(e) }
+            let d = try { bloodsheds.parse_float_token(parts[3])? } catch { e => fail shed_err(e) }
+            let e = try { bloodsheds.parse_float_token(parts[4])? } catch { e => fail shed_err(e) }
+            let f = try { bloodsheds.parse_float_token(parts[5])? } catch { e => fail shed_err(e) }
+            .Some(bloodsheds.Affine { a, b, c, d, e, f })
+        },
+    }
+}
+
+fn cmd_view(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { CliError } {
+    let pos = positional_args(args, common_value_flags(), common_bool_flags())?
+    if pos.len() != 2u64 { fail CliError { message: "usage: view <input> <output> [--interpolation linear] [--pad l,b,r,t]" } }
+    let r = load_input(args, pos[0])?
+    let rv = r.clone()
+    if flag_present(args, "clip") || flag_value(args, "pad") is .Some(_) {
+        let pad: (u64, u64, u64, u64) = (0u64, 0u64, 0u64, 0u64)
+        match flag_value(args, "pad") {
+            .None => {},
+            .Some(t) => {
+                let parts = t.split(",")
+                if parts.len() != 4u64 { fail CliError { message: "--pad needs l,b,r,t" } }
+                let l = try { bloodsheds.parse_u64_token(parts[0])? } catch { e => fail shed_err(e) }
+                let b = try { bloodsheds.parse_u64_token(parts[1])? } catch { e => fail shed_err(e) }
+                let rr = try { bloodsheds.parse_u64_token(parts[2])? } catch { e => fail shed_err(e) }
+                let tt = try { bloodsheds.parse_u64_token(parts[3])? } catch { e => fail shed_err(e) }
+                pad = (l, b, rr, tt)
+            },
+        }
+        rv = try { bloodsheds.View.trim_zeros(r, pad)? } catch { e => fail shed_err(e) }
+    }
+    let o = bloodsheds.ViewOptions.default()
+    o.interpolation = flag_interp(args)?
+    o.affine = parse_affine_flag(args)?
+    match flag_value(args, "shape") {
+        .None => {},
+        .Some(t) => {
+            let parts = t.split(",")
+            if parts.len() != 2u64 { fail CliError { message: "--shape needs rows,cols" } }
+            let rr = try { bloodsheds.parse_u64_token(parts[0])? } catch { e => fail shed_err(e) }
+            let cc = try { bloodsheds.parse_u64_token(parts[1])? } catch { e => fail shed_err(e) }
+            o.shape = .Some((rr, cc))
+        },
+    }
+    o.crs = flag_opt_crs(args, "crs")?
+    o.nodata = flag_opt_f64(args, "nodata")?
+    match flag_value(args, "dtype") {
+        .None => {},
+        .Some(t) => { o.dtype = .Some(try { bloodsheds.Dtype.from_name(t)? } catch { e => fail shed_err(e) }) },
+    }
+    // Build a target viewfinder from overrides (or keep input viewfinder).
+    let tv = rv.vf.clone()
+    if o.affine is .Some(a) { tv.affine = a }
+    if o.shape is .Some(sh) {
+        tv.rows = sh.0
+        tv.cols = sh.1
+        tv.mask = Vec.filled(sh.0 * sh.1, 1u8)
+    }
+    if o.crs is .Some(c) { tv.crs = c.clone() }
+    if o.nodata is .Some(nd) { tv.nodata = nd }
+    let out = try { bloodsheds.View.view(rv, tv, .Some(rv.vf.clone()), o)? } catch { e => fail shed_err(e) }
+    save_raster(pos[1], out, write_opts(args)?)?
+}
+
+fn cmd_to_crs(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { CliError } {
+    let pos = positional_args(args, common_value_flags(), common_bool_flags())?
+    if pos.len() != 2u64 { fail CliError { message: "usage: to-crs <input> <output> --crs EPSG:xxxx" } }
+    let r = load_input(args, pos[0])?
+    let crs = flag_crs(args, "crs")?
+    let o = bloodsheds.ViewOptions.default()
+    o.interpolation = flag_interp(args)?
+    let out = try { r.to_crs(crs, o)? } catch { e => fail shed_err(e) }
+    save_raster(pos[1], out, write_opts(args)?)?
+}
+
+fn cmd_polygonize(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { CliError } {
+    let pos = positional_args(args, common_value_flags(), common_bool_flags())?
+    if pos.len() != 2u64 { fail CliError { message: "usage: polygonize <input> <output.geojson>" } }
+    let r = load_input(args, pos[0])?
+    let g = bloodsheds.Grid.from_raster(r.clone())
+    let o = bloodsheds.PolygonizeOptions.default()
+    o.connectivity = flag_u64(args, "connectivity", 4u64)?
+    let data: Option<bloodsheds.Raster> = if flag_present(args, "values") { Option.Some(r.clone()) } else { Option.None }
+    let shapes = try { g.polygonize(data, o)? } catch { e => fail shed_err(e) }
+    write_text(pos[1], bloodsheds.polygonize_to_json(shapes))?
+}
+
+fn dispatch(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { CliError } {
+    if args.len() == 0u64 {
+        fail CliError { message: "usage: bloodsheds-cli <command> ... (info, flowdir, fill-depressions, fill-pits, resolve-flats, detect-pits, detect-depressions, detect-flats, accumulation, catchment, hand, stream-order, extract-river-network, extract-profiles, distance-to-outlet, distance-to-ridge, cell-dh, cell-distances, cell-slopes, snap, view, to-crs, polygonize)" }
+    }
+    let cmd = args[0]
+    let rest: Vec<str> = Vec.with_capacity<str>(args.len() - 1u64)
+    let i: u64 = 1u64
+    while i < args.len() { rest.push(args[i].clone()); i += 1u64 }
+    if cmd == "info" { cmd_info(rest)? }
+    else if cmd == "flowdir" { cmd_flowdir(rest)? }
+    else if cmd == "fill-depressions" { cmd_fill_depressions(rest)? }
+    else if cmd == "fill-pits" { cmd_fill_pits(rest)? }
+    else if cmd == "resolve-flats" { cmd_resolve_flats(rest)? }
+    else if cmd == "detect-pits" { cmd_detect(rest, 0u8)? }
+    else if cmd == "detect-depressions" { cmd_detect(rest, 1u8)? }
+    else if cmd == "detect-flats" { cmd_detect(rest, 2u8)? }
+    else if cmd == "accumulation" { cmd_accumulation(rest)? }
+    else if cmd == "catchment" { cmd_catchment(rest)? }
+    else if cmd == "hand" { cmd_hand(rest)? }
+    else if cmd == "stream-order" { cmd_stream_order(rest)? }
+    else if cmd == "extract-river-network" { cmd_extract_network(rest)? }
+    else if cmd == "extract-profiles" { cmd_extract_profiles(rest)? }
+    else if cmd == "distance-to-outlet" { cmd_distance_to_outlet(rest)? }
+    else if cmd == "distance-to-ridge" { cmd_distance_to_ridge(rest)? }
+    else if cmd == "cell-dh" { cmd_cell_dh(rest)? }
+    else if cmd == "cell-distances" { cmd_cell_distances(rest)? }
+    else if cmd == "cell-slopes" { cmd_cell_slopes(rest)? }
+    else if cmd == "snap" { cmd_snap(rest)? }
+    else if cmd == "view" { cmd_view(rest)? }
+    else if cmd == "to-crs" { cmd_to_crs(rest)? }
+    else if cmd == "polygonize" { cmd_polygonize(rest)? }
+    else { fail CliError { message: "unknown command: ${cmd}" } }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        let args = std.os.args()
+        try {
+            dispatch(args)?
+            0u8
+        } catch {
+            CliError { message } => {
+                std.sys.Stdio.eprintln("error: $message")
+                1u8
+            },
+
+        }
+    }
+}

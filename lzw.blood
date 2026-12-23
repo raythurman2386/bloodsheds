@@ -1,0 +1,200 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bloodsheds contributors
+// SPDX-FileCopyrightText: TIFF 6.0 LZW compression scheme (Adobe/Microsoft)
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// TIFF LZW (compression 5) decoder and encoder with MSB-first bit packing and the TIFF
+/// "early change" code-width rule.
+namespace bloodsheds
+
+const LZW_CLEAR: u32 = 256u32
+const LZW_EOI: u32 = 257u32
+
+/// Decode a TIFF LZW stream. Fails with `Parse` on malformed/truncated input or output
+/// larger than `max_out` (0 = unbounded up to 512 MiB).
+pub fn lzw_decode(input: [u8], max_out: u64) -> Vec<u8> fails { ShedError } {
+    let limit = if max_out == 0u64 { 536_870_912u64 } else { max_out }
+    let prefix: Vec<u16> = Vec.filled(4096u64, 0u16)
+    let suffix: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let first_of: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let i: u64 = 0u64
+    while i < 256u64 {
+        suffix[i] = i.to_u8()
+        first_of[i] = i.to_u8()
+        i += 1u64
+    }
+    let out: Vec<u8> = []
+    let stack: Vec<u8> = []
+    let pos: u64 = 0u64
+    let n = input.len()
+    let bitbuf: u64 = 0u64
+    let bitcnt: u64 = 0u64
+    let width: u64 = 9u64
+    let next_code: u64 = 258u64
+    let prev_code: i64 = -1i64
+    loop {
+        while bitcnt < width {
+            if pos >= n { fail ShedError.Parse("truncated TIFF LZW stream") }
+            bitbuf = (bitbuf << 8u64) | input[pos].to_u64()
+            pos += 1u64
+            bitcnt += 8u64
+        }
+        let shift = bitcnt - width
+        let mask = (1u64 << width) - 1u64
+        let code_u = (bitbuf >> shift) & mask
+        bitcnt -= width
+        if bitcnt == 0u64 { bitbuf = 0u64 } else { bitbuf = bitbuf & ((1u64 << bitcnt) - 1u64) }
+        if code_u == LZW_CLEAR.to_u64() {
+            width = 9u64
+            next_code = 258u64
+            prev_code = -1i64
+            continue
+        }
+        if code_u == LZW_EOI.to_u64() { break }
+        let code = code_u.to_i64()
+        if prev_code < 0i64 {
+            if code >= 256i64 { fail ShedError.Parse("invalid TIFF LZW first code") }
+            if out.len() >= limit { fail ShedError.BadInput("TIFF LZW output exceeds limit") }
+            out.push(code.to_u64().to_u8())
+            prev_code = code
+            continue
+        }
+        let prev = prev_code.to_u64()
+        if code < 0i64 || code.to_u64() > next_code {
+            fail ShedError.Parse("invalid TIFF LZW code")
+        }
+        stack.clear()
+        if code.to_u64() == next_code {
+            // Special KwKwK case: string(prev) + first(prev)
+            stack.push(first_of[prev])
+            let cur = prev
+            while cur >= 256u64 {
+                stack.push(suffix[cur])
+                cur = prefix[cur].to_u64()
+            }
+            stack.push(cur.to_u8())
+        } else {
+            let cur = code.to_u64()
+            while cur >= 256u64 {
+                stack.push(suffix[cur])
+                cur = prefix[cur].to_u64()
+            }
+            stack.push(cur.to_u8())
+        }
+        let first = if code.to_u64() == next_code { first_of[prev] } else { first_of[code.to_u64()] }
+        // stack holds bytes in reverse order (last byte first)
+        while stack.len() > 0u64 {
+            if out.len() >= limit { fail ShedError.BadInput("TIFF LZW output exceeds limit") }
+            let b = stack.pop() ?? 0u8
+            out.push(b)
+        }
+        if next_code < 4096u64 {
+            prefix[next_code] = prev.to_u16()
+            suffix[next_code] = first
+            first_of[next_code] = first_of[prev]
+            next_code += 1u64
+            if next_code == ((1u64 << width) - 1u64) && width < 12u64 {
+                width += 1u64
+            }
+        }
+        prev_code = code
+    }
+    out
+}
+
+/// Encode bytes with TIFF LZW (compression 5).
+pub fn lzw_encode(input: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let bitbuf: u64 = 0u64
+    let bitcnt: u64 = 0u64
+    let width: u64 = 9u64
+    let dict = std.Map.new<u64, u64>()
+    // Emit a code with current width.
+    // Inline helper is avoided; duplicate loops keep ownership simple.
+    // Write CLEAR.
+    bitbuf = (bitbuf << 9u64) | 256u64
+    bitcnt += 9u64
+    while bitcnt >= 8u64 {
+        let sh = bitcnt - 8u64
+        out.push(((bitbuf >> sh) & 255u64).to_u8())
+        bitcnt -= 8u64
+        if bitcnt == 0u64 { bitbuf = 0u64 } else { bitbuf = bitbuf & ((1u64 << bitcnt) - 1u64) }
+    }
+    let n = input.len()
+    if n == 0u64 {
+        // EOI
+        bitbuf = (bitbuf << width) | 257u64
+        bitcnt += width
+        while bitcnt >= 8u64 {
+            let sh = bitcnt - 8u64
+            out.push(((bitbuf >> sh) & 255u64).to_u8())
+            bitcnt -= 8u64
+            if bitcnt == 0u64 { bitbuf = 0u64 } else { bitbuf = bitbuf & ((1u64 << bitcnt) - 1u64) }
+        }
+        if bitcnt > 0u64 { out.push(((bitbuf << (8u64 - bitcnt)) & 255u64).to_u8()) }
+        return out
+    }
+    let next_code: u64 = 258u64
+    let prefix: u64 = input[0].to_u64()
+    let i: u64 = 1u64
+    while i < n {
+        let b = input[i].to_u64()
+        let key = (prefix << 8u64) | b
+        if dict.contains(key) {
+            prefix = dict.get(key) ?? 0u64
+        } else {
+            // emit prefix
+            bitbuf = (bitbuf << width) | prefix
+            bitcnt += width
+            while bitcnt >= 8u64 {
+                let sh = bitcnt - 8u64
+                out.push(((bitbuf >> sh) & 255u64).to_u8())
+                bitcnt -= 8u64
+                if bitcnt == 0u64 { bitbuf = 0u64 } else { bitbuf = bitbuf & ((1u64 << bitcnt) - 1u64) }
+            }
+            if next_code < 4096u64 {
+                dict.insert(key, next_code)
+                next_code += 1u64
+                // The decoder's next free code lags the encoder by one emitted code, so the
+                // encoder switches widths when next_code reaches 2^width (early-change rule).
+                if next_code == (1u64 << width) && width < 12u64 {
+                    width += 1u64
+                }
+            } else {
+                // emit CLEAR with current width and reset
+                bitbuf = (bitbuf << width) | 256u64
+                bitcnt += width
+                while bitcnt >= 8u64 {
+                    let sh = bitcnt - 8u64
+                    out.push(((bitbuf >> sh) & 255u64).to_u8())
+                    bitcnt -= 8u64
+                    if bitcnt == 0u64 { bitbuf = 0u64 } else { bitbuf = bitbuf & ((1u64 << bitcnt) - 1u64) }
+                }
+                dict.clear()
+                width = 9u64
+                next_code = 258u64
+            }
+            prefix = b
+        }
+        i += 1u64
+    }
+    // emit final prefix and EOI
+    bitbuf = (bitbuf << width) | prefix
+    bitcnt += width
+    while bitcnt >= 8u64 {
+        let sh = bitcnt - 8u64
+        out.push(((bitbuf >> sh) & 255u64).to_u8())
+        bitcnt -= 8u64
+        if bitcnt == 0u64 { bitbuf = 0u64 } else { bitbuf = bitbuf & ((1u64 << bitcnt) - 1u64) }
+    }
+    bitbuf = (bitbuf << width) | 257u64
+    bitcnt += width
+    while bitcnt >= 8u64 {
+        let sh = bitcnt - 8u64
+        out.push(((bitbuf >> sh) & 255u64).to_u8())
+        bitcnt -= 8u64
+        if bitcnt == 0u64 { bitbuf = 0u64 } else { bitbuf = bitbuf & ((1u64 << bitcnt) - 1u64) }
+    }
+    if bitcnt > 0u64 {
+        out.push(((bitbuf << (8u64 - bitcnt)) & 255u64).to_u8())
+    }
+    out
+}

@@ -1,0 +1,128 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bloodsheds contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// Unit tests for CLI argument parsing, flag validation, and error paths.
+namespace bloodsheds_cli
+
+test "flag_value supports space and equals forms" {
+    let a = ["flowdir", "in.tif", "out.tif", "--routing", "dinf", "--compress=lzw"]
+    assert flag_value(a, "routing") is .Some("dinf")
+    assert flag_value(a, "compress") is .Some("lzw")
+    assert flag_value(a, "missing") is .None
+    assert flag_present(a, "routing")
+    assert !flag_present(a, "missing")
+    assert flag_str(a, "missing", "d8") == "d8"
+    assert flag_str(a, "routing", "d8") == "dinf"
+}
+
+test "positional_args strips recognized flags and preserves negative numbers" {
+    let vflags = ["routing", "nodata", "x", "y"]
+    let bflags = ["return-index"]
+    let a = ["snap", "in.tif", "-97.3,32.7", "out.json", "--routing=d8", "--return-index", "--x", "-97.3"]
+    let pos = positional_args(a, vflags, bflags)?
+    assert pos.len() == 4u64
+    assert pos[0] == "snap" && pos[1] == "in.tif" && pos[2] == "-97.3,32.7" && pos[3] == "out.json"
+    let b = ["cmd", "--x", "-97.3"]
+    let pos2 = positional_args(b, vflags, bflags)?
+    assert pos2.len() == 1u64 && pos2[0] == "cmd"
+}
+
+test "positional_args rejects unknown and malformed flags" {
+    let vflags = ["routing"]
+    let bflags = ["return-index"]
+    let unknown = try {
+        let _ = positional_args(["cmd", "--bogus"], vflags, bflags)?
+        false
+    } catch { CliError { .. } => true }
+    assert unknown
+    let missing = try {
+        let _ = positional_args(["cmd", "--routing"], vflags, bflags)?
+        false
+    } catch { CliError { .. } => true }
+    assert missing
+    let bool_val = try {
+        let _ = positional_args(["cmd", "--return-index=yes"], vflags, bflags)?
+        false
+    } catch { CliError { .. } => true }
+    assert bool_val
+    let short = try {
+        let _ = positional_args(["cmd", "-z"], vflags, bflags)?
+        false
+    } catch { CliError { .. } => true }
+    assert short
+}
+
+test "numeric and enum flag parsers apply defaults and reject bad values" {
+    let args = ["--routing", "dinf", "--algorithm", "recursive", "--xytype", "index",
+                "--interpolation", "linear", "--blockxsize", "128", "--nodata", "nan"]
+    assert flag_routing(args)? is .Dinf
+    assert flag_algorithm(args)? is .Recursive
+    assert flag_xytype(args)? is .Index
+    assert flag_interp(args)? is .Linear
+    assert flag_u64(args, "blockxsize", 256u64)? == 128u64
+    assert flag_u64(args, "blockysize", 256u64)? == 256u64
+    assert flag_f64(args, "eps", 1e-5)? == 1e-5
+    assert flag_opt_f64(args, "nodata")? is .Some(_)
+    assert flag_opt_f64(["--routing", "d8"], "nodata")? is .None
+    let bad_route = try {
+        let _ = flag_routing(["--routing", "triangle"])?
+        false
+    } catch { CliError { .. } => true }
+    assert bad_route
+    let bad_num = try {
+        let _ = flag_u64(["--blockxsize", "many"], "blockxsize", 256u64)?
+        false
+    } catch { CliError { .. } => true }
+    assert bad_num
+}
+
+test "dirmap parser and CRS flag validation" {
+    let dm = parse_dirmap("64,128,1,2,4,8,16,32")?
+    assert dm == bloodsheds.DEFAULT_DIRMAP
+    assert flag_dirmap([])? == bloodsheds.DEFAULT_DIRMAP
+    let bad = try {
+        let _ = parse_dirmap("1,2,3")?
+        false
+    } catch { CliError { .. } => true }
+    assert bad
+    let crs = flag_crs(["--crs", "EPSG:4326"], "crs")?
+    assert crs.epsg == 4326i64
+    let missing = try {
+        let _ = flag_crs([], "crs")?
+        false
+    } catch { CliError { .. } => true }
+    assert missing
+    let bad_crs = try {
+        let _ = flag_opt_crs(["--crs", "not-a-crs"], "crs")?
+        false
+    } catch { CliError { .. } => true }
+    assert bad_crs
+    assert flag_opt_crs([], "crs")? is .None
+}
+
+test "cli loads fixture raster and rejects missing files" {
+    provide { std.sys.SystemFs } {
+    let r = load_raster("fixtures/upstream/dem.tif", 1u64, .None)?
+    assert r.vf.rows == 359u64 && r.vf.cols == 367u64
+    assert r.dtype is bloodsheds.Dtype.I16
+    assert r.vf.crs.epsg == 4326i64
+    let asc = load_raster("fixtures/upstream/dir.asc", 1u64, .None)?
+    assert asc.vf.rows == 359u64 && asc.vf.cols == 367u64
+    let missing = try {
+        let _ = load_raster("fixtures/upstream/does-not-exist.tif", 1u64, .None)?
+        false
+    } catch { CliError { .. } => true }
+    assert missing
+    }
+}
+
+test "cli write options parse flags" {
+    let o = write_opts(["--compress", "lzw", "--blockxsize", "64", "--blockysize=32",
+                        "--dtype", "float32", "--nodata", "-9999", "--interpolation", "linear"])?
+    assert o.compress == "lzw"
+    assert o.blockxsize == 64u64 && o.blockysize == 32u64
+    assert o.dtype is .Some(bloodsheds.Dtype.F32)
+    assert o.nodata is .Some(_)
+    assert o.interpolation is .Linear
+    let d = write_opts([])?
+    assert d.compress == "" && d.blockxsize == 256u64 && d.blockysize == 256u64
+}

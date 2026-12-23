@@ -1,0 +1,15 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bloodsheds contributors
+// SPDX-FileCopyrightText: Copyright (c) 2016 Matt Bartos and pysheds contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// `bloodsheds`: pure-Blood port of pysheds' active hydrology and raster grid library.
+///
+/// Pure Blood (`caps: []`), no FFI, no Python/NumPy/GDAL/PROJ runtime dependencies. The
+/// `host/` and `wasm/` workspace members are thin adapters that own I/O and the C ABI.
+Package {
+    name: "bloodsheds"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_caps: [.Fs, .Env]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}
