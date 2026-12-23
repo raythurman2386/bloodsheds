@@ -106,7 +106,7 @@ jobs:
         run: |
           git clone --depth 1 --branch master https://github.com/pysheds/pysheds.git /tmp/pysheds
           actual="$(git -C /tmp/pysheds rev-parse HEAD)"
-          if [ "$actual" != "06544cd0570226a2ecfc5942818bf52665d8928d" ]; then
+          if [ "$actual" != "06544cd0570226a2ecfc5942818bf52665d892d8" ]; then
             echo "pysheds master moved: expected pinned 06544cd..., got $actual" >&2
             exit 1
           fi

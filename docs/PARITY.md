@@ -1,7 +1,7 @@
 # Parity policy and verification
 
 The upstream oracle is pysheds at commit
-`06544cd0570226a2ecfc5942818bf52665d8928d` (the commit checked out for this port).
+`06544cd0570226a2ecfc5942818bf52665d892d8` (the commit checked out for this port).
 The oracle checkout is used only for development and CI parity checks; it is not
 vendored into the core.
 

@@ -206,7 +206,7 @@ priv fn thresh_p(r: Raster, t: f64) -> Raster fails { ShedError } {
 test "golden metadata and raster fixtures" {
     provide { std.sys.Host } {
         let gf = load_golden()?
-        assert gf.upstream_commit == "06544cd0570226a2ecfc5942818bf52665d8928d"
+        assert gf.upstream_commit == "06544cd0570226a2ecfc5942818bf52665d892d8"
         let dem_bytes = std.sys.Fs.read("fixtures/upstream/dem.tif")?
         let dem = read_raster_bytes(dem_bytes.view_of(), ReadRasterOptions.default())?
         assert check_meta(gf, "meta_dem", dem)

@@ -16,7 +16,7 @@ bloodsheds is a pure-Blood port of the active modules of pysheds:
   pysheds
   Copyright (c) 2016 Matt Bartos and pysheds contributors
   Upstream repository: https://github.com/pysheds/pysheds
-  Upstream commit: 06544cd0570226a2ecfc5942818bf52665d8928d
+  Upstream commit: 06544cd0570226a2ecfc5942818bf52665d892d8
   License: GPL-3.0-or-later
 
 The algorithms, parameter defaults, behavioral quirks, test cases and bundled

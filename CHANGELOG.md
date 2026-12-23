@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here. The project follows
 GPL-3.0-or-later and tracks upstream pysheds behavior at commit
-`06544cd0570226a2ecfc5942818bf52665d8928d`.
+`06544cd0570226a2ecfc5942818bf52665d892d8`.
 
 ## 0.1.0 — unreleased (review build)
 

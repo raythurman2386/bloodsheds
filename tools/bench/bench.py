@@ -136,7 +136,7 @@ print(json.dumps(out))
     report = {
         "blood_version": "0.0.19",
         "bloodsheds_version": "0.1.0",
-        "upstream_commit": "06544cd0570226a2ecfc5942818bf52665d8928d",
+        "upstream_commit": "06544cd0570226a2ecfc5942818bf52665d892d8",
         "timing": "median of 3 runs, seconds, wall clock",
         "cli_includes_io": True,
         "cli": cli_results,

@@ -295,7 +295,7 @@ def main():
         cases.append(summarize(nm, arr, full=True))
 
     out = {
-        "upstream_commit": "06544cd0570226a2ecfc5942818bf52665d8928d",
+        "upstream_commit": "06544cd0570226a2ecfc5942818bf52665d892d8",
         "upstream_repo": "https://github.com/pysheds/pysheds",
         "generator": "tools/parity/generate_oracle.py",
         "note": "FNV-1a 64 over normalized little-endian f64 bits; NaN canonicalized to 0x7ff8000000000000. Full arrays only for small synthetic cases.",

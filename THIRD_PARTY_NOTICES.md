@@ -4,7 +4,7 @@
 
 - Project: pysheds — simple and fast watershed delineation in Python
 - Repository: https://github.com/pysheds/pysheds
-- Pinned upstream commit: `06544cd0570226a2ecfc5942818bf52665d8928d`
+- Pinned upstream commit: `06544cd0570226a2ecfc5942818bf52665d892d8`
 - Copyright: Copyright (c) 2016 Matt Bartos and pysheds contributors
 - License: GPL-3.0-or-later (full text in `LICENSE`; upstream copy in
   `fixtures/upstream/LICENSE.pysheds`)

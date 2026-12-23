@@ -387,7 +387,7 @@ def main():
     passed = sum(1 for r in results if r.get("pass"))
     total = len(results)
     report = {
-        "upstream_commit": "06544cd0570226a2ecfc5942818bf52665d8928d",
+        "upstream_commit": "06544cd0570226a2ecfc5942818bf52665d892d8",
         "cli": args.cli,
         "cases_total": total,
         "cases_passed": passed,
