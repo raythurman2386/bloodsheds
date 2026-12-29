@@ -18,11 +18,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang lld nodejs python3
 
-      - name: Install Blood 0.0.19
+      - name: Install Blood 0.0.26
         run: |
           mkdir -p "$HOME/.blood"
           curl -fsSL -o /tmp/blood.tar.gz \
-            https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz
+            https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz
           tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood"
           echo "$HOME/.blood" >> "$GITHUB_PATH"
           "$HOME/.blood/blood" --version
@@ -85,11 +85,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang lld python3
 
-      - name: Install Blood 0.0.19
+      - name: Install Blood 0.0.26
         run: |
           mkdir -p "$HOME/.blood"
           curl -fsSL -o /tmp/blood.tar.gz \
-            https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz
+            https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz
           tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood"
           echo "$HOME/.blood" >> "$GITHUB_PATH"
 

@@ -37,7 +37,7 @@ A complete, pure-Blood port of the active raster-hydrology core of
 
 ## Quick start
 
-Requirements: Blood `0.0.19` (Linux x86-64/macOS arm64), Clang 16+ and `wasm-ld` for
+Requirements: Blood `0.0.26` (Linux x86-64/macOS arm64), Clang 16+ and `wasm-ld` for
 WASM builds, Node.js 18+ for the WASM smoke test, Python 3.10+ only for the optional
 differential oracle tools.
 
