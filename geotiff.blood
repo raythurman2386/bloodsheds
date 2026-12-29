@@ -817,14 +817,14 @@ priv fn dtype_layout(d: Dtype) -> (u16, u16) {
     }
 }
 
-priv fn push_entry(mut w: std.bytes.Writer, tag: u16, typ: u16, count: u32, value: u32) {
+priv fn push_entry(mut w: Vec<u8>, tag: u16, typ: u16, count: u32, value: u32) {
     w.push_u16_le(tag)
     w.push_u16_le(typ)
     w.push_u32_le(count)
     w.push_u32_le(value)
 }
 
-priv fn push_f64_le(mut w: std.bytes.Writer, v: f64) {
+priv fn push_f64_le(mut w: Vec<u8>, v: f64) {
     w.push_u64_le(std.f64.to_bits(v))
 }
 
@@ -997,8 +997,8 @@ pub fn write_geotiff_bytes(
         poff += tile_bytes[ti]
         ti += 1u64
     }
-    let w = std.bytes.Writer.with_capacity(poff)
-    w.push_u8(73u8); w.push_u8(73u8); w.push_u16_le(42u16); w.push_u32_le(8u32)
+    let w = Vec.with_capacity<u8>(poff)
+    w.push(73u8); w.push(73u8); w.push_u16_le(42u16); w.push_u32_le(8u32)
     w.push_u16_le(n_entries.to_u16())
     // tags sorted ascending
     push_entry(mut w, 256u16, 4u16, 1u32, cols.to_u32())
@@ -1043,7 +1043,7 @@ pub fn write_geotiff_bytes(
         push_entry(mut w, 42113u16, 2u16, nodata_ascii.len().to_u32(), ndv)
     }
     w.push_u32_le(0u32)
-    while w.len() < align8(ifd_end) { w.push_u8(0u8) }
+    while w.len() < align8(ifd_end) { w.push(0u8) }
     if north_up {
         push_f64_le(mut w, t.a)
         push_f64_le(mut w, -t.e)
@@ -1070,11 +1070,11 @@ pub fn write_geotiff_bytes(
         let fi: u64 = 0u64
         while fi < bands { w.push_u16_le(format); fi += 1u64 }
     }
-    while w.len() < offsets_off { w.push_u8(0u8) }
+    while w.len() < offsets_off { w.push(0u8) }
     for o in tile_off_abs { w.push_u32_le(o.to_u32()) }
-    while w.len() < counts_off { w.push_u8(0u8) }
+    while w.len() < counts_off { w.push(0u8) }
     for c in tile_bytes { w.push_u32_le(c.to_u32()) }
-    while w.len() < data_off { w.push_u8(0u8) }
+    while w.len() < data_off { w.push(0u8) }
     w.push_bytes(tile_raw_bytes.view_of())
-    w.into_vec()
+    w
 }
